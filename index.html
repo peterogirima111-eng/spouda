@@ -96,7 +96,10 @@ var LADDER = [1, 3, 7, 14, 30, 60];
 
 var sb, U = null, P = null, isAdmin = false, view = 'auth', mode = 'login', msg = '', msgOk = false, busy = false;
 var D = {courses: [], due: {cards: 0, qs: 0}, prog: {}, streak: 0}, cur = null, mats = [];
-var onb = {step: 1, unis: [], progs: [], crs: [], uni: '', prog: '', level: '300', sel: {}};
+var onb = {step: 1, unis: [], progs: [], crs: [], uni: '', prog: '', level: '300', sem: '1', sel: {}};
+var semF = (function () { try { return localStorage.getItem('spouda-sem') || 'all'; } catch (e) { return 'all'; } })();
+function semChips(act, cur) { return [['1', 'First semester'], ['2', 'Second semester'], ['all', 'Both']].map(function (x) { return '<button class="chip' + (cur === x[0] ? ' on' : '') + '" data-a="' + act + '" data-v="' + x[0] + '">' + x[1] + '</button>'; }).join(''); }
+function semOk(c, f) { return f === 'all' || semOf(c) === 0 || String(semOf(c)) === f; }
 var adm = {tab: 'structure', unis: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, edit: null, pick: {}, cname: '', clevel: ''};
 function keepAdm() { if ($('a_course')) adm.cname = $('a_course').value; if ($('a_level')) adm.clevel = $('a_level').value; }
 function lvOpts(sel) { return '<option value="">Any level</option>' + ['100', '200', '300', '400', '500', '600'].map(function (l) { return '<option' + (String(sel) === l ? ' selected' : '') + '>' + l + '</option>'; }).join(''); }
@@ -173,7 +176,7 @@ async function doAuth() {
 async function startOnboard() {
   var a = await sb.from('universities').select('id,name').order('name');
   onb.unis = a.data || []; onb.step = 1; onb.progs = []; onb.crs = [];
-  onb.uni = P.university_id || ''; onb.prog = P.program_id || ''; onb.level = P.level ? String(P.level) : '300';
+  onb.uni = P.university_id || ''; onb.prog = P.program_id || ''; onb.level = P.level ? String(P.level) : '300'; onb.sem = semF;
   onb.sel = {}; D.courses.forEach(function (c) { onb.sel[c.id] = true; });
   if (onb.uni) await loadProgs();
   view = 'onboard'; msg = ''; render();
@@ -183,10 +186,10 @@ async function loadCrs() {
   var a = await sb.from('courses').select('id,name,level').eq('program_id', onb.prog).order('name');
   var all = a.data || [], lv = parseInt(onb.level, 10);
   var f = all.filter(function (c) { var l = lvOf(c); return l == null || l === lv; });
-  onb.crs = f.length ? f : all;
+  f = f.length ? f : all; onb.crs = f.filter(function (c) { return semOk(c, onb.sem); });
 }
 async function saveOnb() {
-  var ids = Object.keys(onb.sel).filter(function (k) { return onb.sel[k]; });
+  var vis = onb.crs.map(function (c) { return c.id; }), ids = Object.keys(onb.sel).filter(function (k) { return onb.sel[k] && vis.indexOf(k) > -1; });
   if (!ids.length) { say('Pick at least one course.'); render(); return; }
   busy = true; render();
   var r = await sb.from('profiles').update({university_id: onb.uni, program_id: onb.prog, level: parseInt(onb.level, 10)}).eq('id', U.id);
@@ -195,6 +198,7 @@ async function saveOnb() {
   if (d.error) { fail(d.error); return; }
   var i = await sb.from('enrollments').insert(ids.map(function (c) { return {user_id: U.id, course_id: c}; }));
   if (i.error) { fail(i.error); return; }
+  semF = onb.sem; try { localStorage.setItem('spouda-sem', semF); } catch (e) {}
   busy = false; await afterLogin();
 }
 
@@ -431,10 +435,10 @@ V.onboard = function () {
     return head + '<h1>Where do you study?</h1><div class="sub" style="font-size:14px">We use this to load the right textbooks and past questions for you.</div>' + banner() + empty
       + '<div class="card" style="display:flex;flex-direction:column;gap:16px"><label class="fld">University<select class="in" data-f="uni">' + opts(onb.unis, onb.uni, 'Choose your university') + '</select></label>'
       + '<label class="fld">Program<select class="in" data-f="prog">' + opts(onb.progs, onb.prog, onb.uni ? 'Choose your program' : 'Choose a university first') + '</select></label>'
-      + '<div class="fld">Level<div class="chips">' + lv + '</div></div></div>'
+      + '<div class="fld">Level<div class="chips">' + lv + '</div></div><div class="fld">Semester<div class="chips">' + semChips('osem', onb.sem) + '</div></div></div>'
       + '<button class="btn" data-a="onb2"' + (onb.prog ? '' : ' disabled') + '>Continue</button>' + (isAdmin ? '<button class="link" data-a="tab" data-v="admin">Open Admin</button>' : '');
   }
-  var count = Object.keys(onb.sel).filter(function (k) { return onb.sel[k]; }).length;
+  var count = onb.crs.filter(function (c) { return onb.sel[c.id]; }).length;
   var rows = bySem(onb.crs, function (c) { return '<label class="row"><input type="checkbox" data-f="crs" value="' + esc(c.id) + '"' + (onb.sel[c.id] ? ' checked' : '') + '>' + esc(c.name) + '</label>'; });
   return head + '<h1>Pick your courses</h1><div class="sub" style="font-size:14px">These are the courses offered for your level. Tick the ones you take.</div>' + banner()
     + '<div class="card" style="padding:6px 16px">' + (rows || '<div class="sub" style="padding:14px 0">No courses have been added for this program yet.</div>') + '</div>'
@@ -454,8 +458,8 @@ V.home = function () {
     + (D.courses.length ? '<div class="card full"><h2 style="margin-bottom:6px">My courses</h2>' + rows + '</div>' : '');
 };
 V.courses = function () {
-  var rows = bySem(D.courses, function (c) { return '<button class="tap" data-a="course" data-v="' + esc(c.id) + '"><div style="display:flex;justify-content:space-between;gap:10px"><span style="font-weight:700;font-size:15px">' + esc(c.name) + '</span><span class="sub">' + progLine(c) + '</span></div>' + progBar(c) + '</button>'; });
-  return '<div style="padding:4px"><div class="sub" style="font-size:13px">Your program</div><h1>Courses</h1></div>' + (rows || '<div class="card sub">No courses yet.</div>') + '<button class="link" data-a="editCourses" style="align-self:flex-start">Change my courses</button>';
+  var rows = bySem(D.courses.filter(function (c) { return semOk(c, semF); }), function (c) { return '<button class="tap" data-a="course" data-v="' + esc(c.id) + '"><div style="display:flex;justify-content:space-between;gap:10px"><span style="font-weight:700;font-size:15px">' + esc(c.name) + '</span><span class="sub">' + progLine(c) + '</span></div>' + progBar(c) + '</button>'; });
+  return '<div style="padding:4px"><div class="sub" style="font-size:13px">Your program</div><h1>Courses</h1></div><div class="chips">' + semChips('csem', semF) + '</div>' + (rows || '<div class="card sub">No courses yet.</div>') + '<button class="link" data-a="editCourses" style="align-self:flex-start">Change my courses</button>';
 };
 V.course = function () {
   var list = mats.map(function (m) { return '<div class="row"><div style="flex:1"><div style="font-size:14.5px;font-weight:600">' + esc(m.title) + '</div><div class="sub">' + esc(new Date(m.created_at).toLocaleDateString()) + '</div></div><button class="link danger" data-a="delMat" data-v="' + esc(m.id) + '">Delete</button></div>'; }).join('');
@@ -602,6 +606,8 @@ document.addEventListener('click', async function (e) {
   if (a === 'mode') { mode = mode === 'login' ? 'signup' : 'login'; msg = ''; render(); }
   else if (a === 'auth') await doAuth();
   else if (a === 'lvl') { onb.level = v; render(); }
+  else if (a === 'osem') { onb.sem = v; render(); }
+  else if (a === 'csem') { semF = v; try { localStorage.setItem('spouda-sem', v); } catch (e) {} render(); }
   else if (a === 'onb2') { await loadCrs(); onb.step = 2; msg = ''; render(); }
   else if (a === 'onb1') { onb.step = 1; msg = ''; render(); }
   else if (a === 'onbSave') await saveOnb();

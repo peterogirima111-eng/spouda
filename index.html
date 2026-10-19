@@ -97,7 +97,10 @@ var LADDER = [1, 3, 7, 14, 30, 60];
 var sb, U = null, P = null, isAdmin = false, view = 'auth', mode = 'login', msg = '', msgOk = false, busy = false;
 var D = {courses: [], due: {cards: 0, qs: 0}, prog: {}, streak: 0}, cur = null, mats = [];
 var onb = {step: 1, unis: [], progs: [], crs: [], uni: '', prog: '', level: '300', sel: {}};
-var adm = {tab: 'structure', unis: [], progs: [], crs: [], qkind: 'mcq', csv: null};
+var adm = {tab: 'structure', unis: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, edit: null, pick: {}, cname: '', clevel: ''};
+function keepAdm() { if ($('a_course')) adm.cname = $('a_course').value; if ($('a_level')) adm.clevel = $('a_level').value; }
+function lvOpts(sel) { return '<option value="">Any level</option>' + ['100', '200', '300', '400', '500', '600'].map(function (l) { return '<option' + (String(sel) === l ? ' selected' : '') + '>' + l + '</option>'; }).join(''); }
+function norm(n) { return String(n || '').replace(/\s+/g, '').toLowerCase(); }
 var pr = {mode: 'mixed', course: 'all', focus: 'weak', n: 20, pool: null, items: [], i: 0, res: [], sel: null, typed: '', shown: false, t0: 0, noSave: false, err: ''};
 
 function $(id) { return document.getElementById(id); }
@@ -111,7 +114,7 @@ function banner() { return msg ? '<div class="msg' + (msgOk ? ' ok' : '') + '">'
 function logo() { return '<div class="brand"><img src="' + MARK + '" alt=""><span>Spoudaz\u014d</span></div>'; }
 function opts(list, sel, ph) { return '<option value="">' + esc(ph) + '</option>' + list.map(function (o) { return '<option value="' + esc(o.id) + '"' + (String(o.id) === String(sel) ? ' selected' : '') + '>' + esc(o.label || o.name) + '</option>'; }).join(''); }
 function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)), t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
-function codeOf(name) { var m = String(name || '').match(/\b[A-Za-z]{2,4}\s*-?\s*([1-9])([1-9])(\d)\b/); return m ? {lv: +m[1] * 100, sem: m[2] === '3' ? 1 : (m[2] === '4' ? 2 : 0), n: +m[3]} : null; }
+function codeOf(name) { var m = String(name || '').match(/\b[A-Za-z]{2,5}\s*-?\s*([1-9])([1-9])(\d)\b/); return m ? {lv: +m[1] * 100, sem: m[2] === '3' ? 1 : (m[2] === '4' ? 2 : 0), n: +m[3]} : null; }
 function lvOf(c) { if (c.level) return c.level; var k = codeOf(c.name); return k ? k.lv : null; }
 function semOf(c) { var k = codeOf(c.name); return k ? k.sem : 0; }
 function bySem(list, draw) {
@@ -325,7 +328,7 @@ async function addToCards(it) {
 async function loadAdmin() {
   var q = await Promise.all([
     sb.from('universities').select('id,name,country').order('name'),
-    sb.from('programs').select('id,name,university_id, universities(name)').order('name'),
+    sb.from('programs').select('id,name,faculty,university_id, universities(name)').order('name'),
     sb.from('courses').select('id,name,level,program_id, programs(name)').order('name')]);
   adm.unis = q[0].data || [];
   adm.progs = (q[1].data || []).map(function (p) { p.label = (p.universities ? p.universities.name + ': ' : '') + p.name; return p; });
@@ -549,16 +552,40 @@ V.admin = function () {
       + '<label class="fld">Course for every row (optional)<select class="in" id="csv_course">' + opts(adm.crs, adm.csvCourse || '', 'Match by the course column') + '</select></label>'
       + '<label class="fld">Choose a CSV file<input class="in" type="file" accept=".csv,text/csv" data-f="csv" style="padding:12px 14px;height:auto"></label>' + csvInfo + '</div>';
   }
+  var tg = function (k, label, n) { return '<button class="link" data-a="tog" data-v="' + esc(k) + '" style="flex:1;text-align:left;display:flex;gap:8px;align-items:center;font-weight:700"><span>' + (adm.open[k] ? '\u25BE' : '\u25B8') + '</span><span>' + esc(label) + '</span><span class="sub" style="font-weight:400">' + n + '</span></button>'; };
+  var crow = function (c) {
+    if (adm.edit === c.id) return '<div style="display:flex;flex-direction:column;gap:8px;padding:8px 0"><input class="in" id="e_name" value="' + esc(c.name) + '"><select class="in" id="e_level">' + lvOpts(c.level) + '</select><label style="font-size:13px"><input type="checkbox" id="e_all" checked> Apply to every department offering it</label><div style="display:flex;gap:14px;align-items:center"><button class="btn" data-a="saveCourse" data-v="' + esc(c.id) + '">Save</button><button class="link" data-a="editX">Cancel</button><button class="link danger" data-a="delAll" data-v="' + esc(c.id) + '">Remove everywhere</button></div></div>';
+    return '<div class="row" style="min-height:44px"><span style="flex:1;font-size:14px">' + esc(c.name) + (c.level ? ' <span class="sub">(' + c.level + ')</span>' : '') + '</span><button class="link" data-a="edit" data-v="' + esc(c.id) + '">Edit</button><button class="link danger" data-a="delCourse" data-v="' + esc(c.id) + '">Delete</button></div>';
+  };
+  var prow = function (p) {
+    var k = 'p' + p.id, cl = adm.crs.filter(function (c) { return c.program_id === p.id; }).sort(function (x, y) { return (x.level || 0) - (y.level || 0) || x.name.localeCompare(y.name); });
+    var head = adm.edit === p.id
+      ? '<div style="display:flex;flex-direction:column;gap:8px"><input class="in" id="ep_name" value="' + esc(p.name) + '"><input class="in" id="ep_fac" list="facs" value="' + esc(p.faculty || '') + '" placeholder="Faculty"><div style="display:flex;gap:14px"><button class="btn" data-a="saveProg" data-v="' + esc(p.id) + '">Save</button><button class="link" data-a="editX">Cancel</button></div></div>'
+      : '<div style="display:flex;align-items:center">' + tg(k, p.name, plural(cl.length, 'course')) + '<button class="link" data-a="edit" data-v="' + esc(p.id) + '">Edit</button><button class="link danger" data-a="delProg" data-v="' + esc(p.id) + '">Delete</button></div>';
+    return '<div style="margin:6px 0 0 14px">' + head + (adm.open[k] ? '<div style="margin-left:14px">' + (cl.map(crow).join('') || '<div class="sub" style="padding:6px 0">No courses yet.</div>') + '</div>' : '') + '</div>';
+  };
   var tree = adm.unis.map(function (u) {
-    var ps = adm.progs.filter(function (p) { return p.university_id === u.id; }).map(function (p) {
-      var cs = adm.crs.filter(function (c) { return c.program_id === p.id; }).map(function (c) { return '<div class="row" style="min-height:44px"><span style="flex:1;font-size:14px">' + esc(c.name) + (c.level ? ' <span class="sub">(' + c.level + ')</span>' : '') + '</span><button class="link danger" data-a="delCourse" data-v="' + esc(c.id) + '">Delete</button></div>'; }).join('');
-      return '<div style="margin:10px 0 0 10px"><div style="display:flex;align-items:center"><b style="flex:1;font-size:14.5px">' + esc(p.name) + '</b><button class="link danger" data-a="delProg" data-v="' + esc(p.id) + '">Delete</button></div>' + cs + '</div>';
+    var ps = adm.progs.filter(function (p) { return p.university_id === u.id; }), fs = [];
+    ps.forEach(function (p) { var f = p.faculty || 'No faculty'; if (fs.indexOf(f) < 0) fs.push(f); });
+    var body = fs.map(function (f) {
+      var fp = ps.filter(function (p) { return (p.faculty || 'No faculty') === f; }), k = 'f' + u.id + f;
+      return '<div style="margin:8px 0 0 8px"><div style="display:flex">' + tg(k, f, plural(fp.length, 'department')) + '</div>' + (adm.open[k] ? fp.map(prow).join('') : '') + '</div>';
     }).join('');
-    return '<div style="margin-top:12px"><div style="display:flex;align-items:center"><b style="flex:1;font-size:16px">' + esc(u.name) + '</b><button class="link danger" data-a="delUni" data-v="' + esc(u.id) + '">Delete</button></div>' + ps + '</div>';
+    var uk = 'u' + u.id;
+    return '<div style="margin-top:12px"><div style="display:flex;align-items:center">' + tg(uk, u.name, plural(ps.length, 'department')) + '<button class="link danger" data-a="delUni" data-v="' + esc(u.id) + '">Delete</button></div>' + (adm.open[uk] ? body : '') + '</div>';
   }).join('');
-  return h + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>1. Add a university</h2><label class="fld">Name<input class="in" id="a_uni"></label><label class="fld">Country<input class="in" id="a_country"></label><button class="btn" data-a="addUni">Add university</button></div>'
-    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>2. Add a program</h2><label class="fld">University<select class="in" id="a_pu">' + opts(adm.unis, '', 'Choose a university') + '</select></label><label class="fld">Program name<input class="in" id="a_prog" placeholder="e.g. Medicine and Surgery"></label><button class="btn" data-a="addProg">Add program</button></div>'
-    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>3. Add a course</h2><label class="fld">Program<select class="in" id="a_cp">' + opts(adm.progs, '', 'Choose a program') + '</select></label><label class="fld">Course name<input class="in" id="a_course" placeholder="e.g. PHY 131 Mechanics"></label><label class="fld">Level<select class="in" id="a_level"><option value="">Any level</option><option>100</option><option>200</option><option>300</option><option>400</option><option>500</option><option>600</option></select></label><button class="btn" data-a="addCourse">Add course</button></div>'
+  var allF = []; adm.progs.forEach(function (p) { if (p.faculty && allF.indexOf(p.faculty) < 0) allF.push(p.faculty); });
+  var dl = '<datalist id="facs">' + ['Medical Sciences', 'Management Sciences', 'Basic Sciences', 'Engineering', 'Computing'].concat(allF).filter(function (x, i, a) { return a.indexOf(x) === i; }).map(function (f) { return '<option value="' + esc(f) + '">'; }).join('') + '</datalist>';
+  var multi = adm.unis.length > 1;
+  var picker = allF.concat(['']).map(function (f) {
+    var fp = adm.progs.filter(function (p) { return (p.faculty || '') === f; }); if (!fp.length) return '';
+    return '<div style="margin-top:8px"><div style="display:flex;align-items:center"><b style="flex:1;font-size:13.5px">' + esc(f || 'No faculty') + '</b><button class="link" data-a="selFac" data-v="' + esc(f) + '">Select all</button><button class="link" data-a="clrFac" data-v="' + esc(f) + '">Clear</button></div>'
+      + fp.map(function (p) { return '<label style="display:flex;gap:8px;align-items:center;font-size:14px;padding:5px 0"><input type="checkbox" data-f="pk" value="' + esc(p.id) + '"' + (adm.pick[p.id] ? ' checked' : '') + '> ' + esc(p.name) + (multi && p.universities ? ' <span class="sub">(' + esc(p.universities.name) + ')</span>' : '') + '</label>'; }).join('') + '</div>';
+  }).join('');
+  var np = Object.keys(adm.pick).filter(function (k) { return adm.pick[k]; }).length;
+  return h + dl + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>1. Add a university</h2><label class="fld">Name<input class="in" id="a_uni"></label><label class="fld">Country<input class="in" id="a_country"></label><button class="btn" data-a="addUni">Add university</button></div>'
+    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>2. Add a department</h2><label class="fld">University<select class="in" id="a_pu">' + opts(adm.unis, '', 'Choose a university') + '</select></label><label class="fld">Faculty<input class="in" id="a_fac" list="facs" placeholder="e.g. Engineering"></label><label class="fld">Department name<input class="in" id="a_prog" placeholder="e.g. Medicine and Surgery"></label><button class="btn" data-a="addProg">Add department</button></div>'
+    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>3. Add a course</h2><label class="fld">Course name<input class="in" id="a_course" value="' + esc(adm.cname) + '" placeholder="e.g. PHY 131"></label><label class="fld">Level<select class="in" id="a_level">' + lvOpts(adm.clevel) + '</select></label><div class="lbl">Departments offering it</div><div style="max-height:340px;overflow:auto">' + (picker || '<div class="sub">Add departments first.</div>') + '</div><button class="btn" data-a="addCourse">Add to ' + plural(np, 'department') + '</button></div>'
     + '<div class="card full"><h2>What is set up</h2>' + (tree || '<div class="sub" style="margin-top:6px">Nothing yet. Start with step 1.</div>') + '</div>';
 };
 function render() {
@@ -607,8 +634,29 @@ document.addEventListener('click', async function (e) {
   else if (a === 'qkind') { adm.qkind = v; render(); }
   else if (a === 'importCSV') await importCSV();
   else if (a === 'addUni') { var n = $('a_uni').value.trim(); if (!n) { say('Enter the university name.'); render(); return; } await admInsert('universities', {name: n, country: $('a_country').value.trim() || null}, 'University added.'); }
-  else if (a === 'addProg') { var pu = $('a_pu').value, pn = $('a_prog').value.trim(); if (!pu || !pn) { say('Choose a university and enter the program name.'); render(); return; } await admInsert('programs', {university_id: pu, name: pn}, 'Program added.'); }
-  else if (a === 'addCourse') { var cp = $('a_cp').value, cn = $('a_course').value.trim(), lv = $('a_level').value; if (!cp || !cn) { say('Choose a program and enter the course name.'); render(); return; } await admInsert('courses', {program_id: cp, name: cn, level: lv ? parseInt(lv, 10) : null}, 'Course added.'); }
+  else if (a === 'addProg') { var pu = $('a_pu').value, pn = $('a_prog').value.trim(), pf = $('a_fac').value.trim(); if (!pu || !pn) { say('Choose a university and enter the department name.'); render(); return; } await admInsert('programs', {university_id: pu, name: pn, faculty: pf || null}, 'Department added.'); }
+  else if (a === 'addCourse') {
+    var cn = $('a_course').value.trim(), lv = $('a_level').value, ids = Object.keys(adm.pick).filter(function (k) { return adm.pick[k]; });
+    if (!cn || !ids.length) { keepAdm(); say('Enter the course name and tick at least one department.'); render(); return; }
+    var rows = ids.filter(function (pid) { return !adm.crs.some(function (x) { return String(x.program_id) === pid && norm(x.name) === norm(cn); }); }).map(function (pid) { return {program_id: pid, name: cn, level: lv ? parseInt(lv, 10) : null}; });
+    if (!rows.length) { keepAdm(); say('That course already exists in every chosen department.'); render(); return; }
+    adm.cname = ''; adm.clevel = ''; adm.pick = {};
+    await admInsert('courses', rows, 'Added to ' + plural(rows.length, 'department') + '.');
+  }
+  else if (a === 'tog') { keepAdm(); adm.open[v] = !adm.open[v]; render(); }
+  else if (a === 'edit') { keepAdm(); adm.edit = v; render(); }
+  else if (a === 'editX') { keepAdm(); adm.edit = null; render(); }
+  else if (a === 'selFac' || a === 'clrFac') { keepAdm(); adm.progs.forEach(function (p) { if ((p.faculty || '') === v) adm.pick[p.id] = a === 'selFac'; }); render(); }
+  else if (a === 'saveProg') { var en = $('ep_name').value.trim(); if (!en) return; var r1 = await sb.from('programs').update({name: en, faculty: $('ep_fac').value.trim() || null}).eq('id', v); if (r1.error) { fail(r1.error); return; } adm.edit = null; await loadAdmin(); say('Saved.', true); render(); }
+  else if (a === 'saveCourse') {
+    var c0 = adm.crs.filter(function (x) { return String(x.id) === v; })[0], nn = $('e_name').value.trim(), nl = $('e_level').value; if (!c0 || !nn) return;
+    var q1 = sb.from('courses').update({name: nn, level: nl ? parseInt(nl, 10) : null}); q1 = $('e_all').checked ? q1.eq('name', c0.name) : q1.eq('id', v);
+    var r2 = await q1; if (r2.error) { fail(r2.error); return; } adm.edit = null; await loadAdmin(); say('Saved.', true); render();
+  }
+  else if (a === 'delAll') {
+    var c1 = adm.crs.filter(function (x) { return String(x.id) === v; })[0]; if (!c1 || !window.confirm('Delete ' + c1.name + ' from ALL departments?')) return;
+    var r3 = await sb.from('courses').delete().eq('name', c1.name); if (r3.error) { fail(r3.error); return; } adm.edit = null; await loadAdmin(); say('Deleted everywhere.', true); render();
+  }
   else if (a === 'delUni') await admDelete('universities', v);
   else if (a === 'delProg') await admDelete('programs', v);
   else if (a === 'delCourse') await admDelete('courses', v);
@@ -625,6 +673,7 @@ document.addEventListener('change', async function (e) {
   var f = e.target.dataset && e.target.dataset.f; if (!f) return;
   if (f === 'uni') { onb.uni = e.target.value; onb.prog = ''; onb.progs = []; if (onb.uni) await loadProgs(); render(); }
   else if (f === 'prog') { onb.prog = e.target.value; render(); }
+  else if (f === 'pk') { adm.pick[e.target.value] = e.target.checked; var nb = document.querySelector('[data-a=addCourse]'); if (nb) nb.textContent = 'Add to ' + plural(Object.keys(adm.pick).filter(function (k) { return adm.pick[k]; }).length, 'department'); }
   else if (f === 'crs') { onb.sel[e.target.value] = e.target.checked; render(); }
   else if (f === 'csv') {
     var file = e.target.files && e.target.files[0]; if (!file) return;

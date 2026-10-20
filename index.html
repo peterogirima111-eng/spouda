@@ -98,7 +98,7 @@ var LADDER = [1, 3, 7, 14, 30, 60];
 var sb, U = null, P = null, isAdmin = false, view = 'auth', mode = 'login', msg = '', msgOk = false, busy = false;
 var D = {courses: [], due: {cards: 0, qs: 0}, prog: {}, streak: 0}, cur = null, mats = [];
 var onb = {step: 1, unis: [], facs: [], progs: [], crs: [], uni: '', fac: '', prog: '', level: '300', sel: {}};
-var adm = {tab: 'structure', unis: [], facs: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, csel: {}, cfac: '', cname: '', clevel: ''};
+var adm = {tab: 'structure', unis: [], facs: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, csel: {}, cfac: '', cname: '', clevel: '', pk: {}, pkEdit: {}, lists: {}, codes: {}};
 var pr = {mode: 'mixed', course: 'all', focus: 'weak', n: 20, pool: null, items: [], i: 0, res: [], sel: null, typed: '', shown: false, t0: 0, noSave: false, err: ''};
 
 function $(id) { return document.getElementById(id); }
@@ -113,6 +113,8 @@ function logo() { return '<div class="brand"><img src="' + MARK + '" alt=""><spa
 function opts(list, sel, ph) { return '<option value="">' + esc(ph) + '</option>' + list.map(function (o) { return '<option value="' + esc(o.id) + '"' + (String(o.id) === String(sel) ? ' selected' : '') + '>' + esc(o.label || o.name) + '</option>'; }).join(''); }
 function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)), t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 function codeOf(name) { var m = String(name || '').match(/\b[A-Za-z]{2,4}\s*-?\s*([1-9])([1-9])(\d)\b/); return m ? {lv: +m[1] * 100, sem: m[2] === '3' ? 1 : (m[2] === '4' ? 2 : 0), n: +m[3]} : null; }
+function codeStr(name) { var m = String(name || '').match(/\b([A-Za-z]{2,4})\s*-?\s*([1-9][1-9][0-9])\b/); return m ? (m[1] + m[2]).toUpperCase() : ''; }
+function courseCode(c) { return (c && (c.code || codeStr(c.name))) || ''; }
 function lvOf(c) { if (c.level) return c.level; var k = codeOf(c.name); return k ? k.lv : null; }
 function semOf(c) { var k = codeOf(c.name); return k ? k.sem : 0; }
 function bySem(list, draw) {
@@ -205,7 +207,7 @@ async function saveOnb() {
 async function loadHome() {
   var t = today(), since = addDays(-90);
   var q = await Promise.all([
-    sb.from('enrollments').select('course_id, courses(id,name,level)').eq('user_id', U.id),
+    sb.from('enrollments').select('course_id, courses(id,name,level,code)').eq('user_id', U.id),
     sb.from('flashcards').select('id', {count: 'exact', head: true}).eq('user_id', U.id).lte('due_date', t).gte('step', 0),
     sb.from('question_progress').select('question_id', {count: 'exact', head: true}).eq('user_id', U.id).lte('due_date', t),
     sb.from('topics').select('id,course_id'),
@@ -241,12 +243,14 @@ async function loadPool() {
   var ids = D.courses.map(function (c) { return c.id; });
   pr.pool = {qs: [], prog: {}, cards: []};
   if (!ids.length) return;
+  var byCode = {}; D.courses.forEach(function (c) { var k = courseCode(c); if (k && !byCode[k]) byCode[k] = c.id; });
+  var codes = Object.keys(byCode);
   var q = await Promise.all([
-    sb.from('questions').select('id,course_id,topic,school,year,kind,stem,options,answer,explanation').in('course_id', ids).limit(3000),
+    codes.length ? sb.from('questions').select('id,course_id,course_code,topic,school,year,kind,stem,options,answer,explanation').in('course_code', codes).limit(5000) : Promise.resolve({data: []}),
     sb.from('question_progress').select('question_id,step,due_date,last_correct').eq('user_id', U.id).limit(5000),
     sb.from('flashcards').select('id,course_id,topic_id,question,answer,step,due_date').eq('user_id', U.id).limit(5000)]);
   var er = q[0].error || q[1].error || q[2].error; if (er) say(er.message);
-  pr.pool.qs = q[0].data || [];
+  pr.pool.qs = (q[0].data || []).map(function (x) { x.course_id = byCode[x.course_code] || x.course_id; return x; });
   (q[1].data || []).forEach(function (p) { pr.pool.prog[p.question_id] = p; });
   pr.pool.cards = (q[2].data || []).filter(function (c) { return !c.course_id || ids.indexOf(c.course_id) > -1; });
 }
@@ -332,10 +336,11 @@ async function loadAdmin() {
   var q = await Promise.all([
     sb.from('universities').select('id,name,country').order('name'),
     sb.from('programs').select('id,name,university_id,faculty_id, universities(name)').order('name'),
-    sb.from('courses').select('id,name,level,program_id, programs(name)').order('name'),
+    sb.from('courses').select('id,name,level,code,program_id, programs(name)').order('name'),
     sb.from('faculties').select('id,name,university_id, universities(name)').order('name')]);
   if (q[1].error || q[3].error) say('Run the preseed SQL in Supabase first: ' + (q[1].error || q[3].error).message);
   adm.facs = q[3].data || [];
+  adm.codes = {}; (q[2].data || []).forEach(function (c) { var k = courseCode(c); if (k && !adm.codes[k]) adm.codes[k] = c.name; });
   adm.unis = q[0].data || [];
   adm.progs = (q[1].data || []).map(function (p) { p.label = (p.universities ? p.universities.name + ': ' : '') + p.name; return p; });
   adm.crs = (q[2].data || []).map(function (c) { c.label = (c.programs ? c.programs.name + ': ' : '') + c.name + (c.level ? ' (' + c.level + ')' : ''); return c; });
@@ -356,6 +361,31 @@ async function admRename(table, id, old) {
   var r = await sb.from(table).update({name: n}).eq('id', id);
   if (r.error) { fail(r.error); return; }
   await loadAdmin(); say('Renamed.', true); render();
+}
+function pkv(k) { return k === 'cfac' ? adm.cfac : adm.pk[k]; }
+function pkMatch(list, q) {
+  var w = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+  return list.filter(function (o) { var t = String(o.label || o.name || '').toLowerCase(); return w.every(function (x) { return t.indexOf(x) > -1; }); });
+}
+function pkItems(k, q) {
+  var L = adm.lists[k]; if (!L) return '';
+  var m = pkMatch(L.list, q), show = m.slice(0, 40);
+  return show.map(function (o) { return '<button type="button" class="row" style="width:100%;min-height:48px;text-align:left;background:none;border:0;border-top:1px solid var(--rowline);color:var(--tx);font:inherit;font-size:14px;padding:6px 4px;cursor:pointer" data-a="pkSel" data-p="' + esc(k) + '" data-v="' + esc(o.id) + '">' + esc(o.label || o.name) + '</button>'; }).join('')
+    + (m.length > 40 ? '<div class="sub" style="padding:10px 4px">' + (m.length - 40) + ' more. Keep typing to narrow it down.</div>' : '')
+    + (m.length ? '' : '<div class="sub" style="padding:12px 4px">Nothing matches.</div>');
+}
+function pickerHtml(k, list, ph, sel) {
+  adm.lists[k] = {list: list, ph: ph};
+  var cur = sel == null ? null : list.filter(function (o) { return String(o.id) === String(sel); })[0];
+  var inner;
+  if (cur && !adm.pkEdit[k]) inner = '<div class="row" style="min-height:50px;border:1px solid var(--line);border-radius:14px;padding:0 12px;background:var(--soft)"><span style="flex:1;font-size:14px;font-weight:700">' + esc(cur.label || cur.name) + '</span><button type="button" class="link" data-a="pkEdit" data-p="' + esc(k) + '">Change</button></div>';
+  else inner = '<input class="in" type="search" data-f="pks" data-p="' + esc(k) + '" placeholder="' + esc(ph) + '" autocomplete="off">'
+    + '<div data-pkl="' + esc(k) + '" style="max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:14px;padding:0 10px;margin-top:6px">' + pkItems(k, '') + '</div>';
+  return '<div class="fld" data-pk="' + esc(k) + '">' + inner + '</div>';
+}
+function pkRedraw(k) {
+  var el = document.querySelector('[data-pk="' + k + '"]'), L = adm.lists[k]; if (!el || !L) return;
+  var t = document.createElement('div'); t.innerHTML = pickerHtml(k, L.list, L.ph, pkv(k)); el.replaceWith(t.firstChild);
 }
 function saveDraft() {
   var n = $('a_course'), l = $('a_level'); if (n) adm.cname = n.value; if (l) adm.clevel = l.value;
@@ -391,17 +421,6 @@ function parseCSV(t) {
   return rows;
 }
 function norm(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
-function findCourses(name) {
-  var n = norm(name); if (!n) return [];
-  var m = adm.crs.filter(function (c) { var cn = norm(c.name); return cn === n || cn.indexOf(n) > -1; });
-  if (!m.length) return [];
-  var k = norm(m[0].name); return m.filter(function (c) { return norm(c.name) === k; });
-}
-function findCourse(name) {
-  var n = norm(name); if (!n) return null;
-  var m = adm.crs.filter(function (c) { var cn = norm(c.name); return cn === n || cn.indexOf(n) > -1; });
-  return m.length ? m[0] : null;
-}
 function readCSV(text, forced) {
   var rows = parseCSV(text); if (rows.length < 2) return {rows: [], bad: ['The file has no data rows.'], missing: []};
   var h = rows[0].map(function (x) { return x.trim().toLowerCase(); });
@@ -411,26 +430,27 @@ function readCSV(text, forced) {
   for (var r = 1; r < rows.length; r++) {
     var x = rows[r], g = function (i) { return i > -1 && x[i] != null ? x[i].trim() : ''; };
     var stem = g(iQ); if (!stem) { bad.push('Row ' + (r + 1) + ' has no question text.'); continue; }
-    var cl = forced ? [{id: forced}] : findCourses(g(iC));
-    if (!cl.length) { missing[g(iC) || '(blank)'] = 1; continue; }
+    var cc = forced || codeStr(g(iC));
+    if (!cc || !adm.codes[cc]) { missing[g(iC) || '(blank)'] = 1; continue; }
     var o = g(iO).split('|').map(function (s) { return s.trim(); }).filter(Boolean);
     var kind = g(iK) || (o.length ? 'mcq' : 'short'); if (['mcq', 'short', 'essay'].indexOf(kind) < 0) kind = o.length ? 'mcq' : 'short';
     var ans = g(iA); if (kind === 'mcq' && /^[a-d]$/i.test(ans)) ans = ans.toUpperCase();
     var yr = parseInt(g(iY), 10);
-    cl.forEach(function (course) { out.push({course_id: course.id, topic: g(iT) || null, school: g(iS) || null, year: isNaN(yr) ? null : yr, kind: kind, stem: stem, options: o.length ? o : null, answer: ans || null, explanation: g(iE) || null}); });
+    out.push({course_code: cc, topic: g(iT) || null, school: g(iS) || null, year: isNaN(yr) ? null : yr, kind: kind, stem: stem, options: o.length ? o : null, answer: ans || null, explanation: g(iE) || null});
   }
   return {rows: out, bad: bad, missing: Object.keys(missing)};
 }
 async function importCSV() {
   var rows = adm.csv.rows; if (!rows.length) return;
   busy = true; render();
-  var ids = []; rows.forEach(function (r) { if (ids.indexOf(r.course_id) < 0) ids.push(r.course_id); });
-  var ex = await sb.from('questions').select('course_id,stem').in('course_id', ids).limit(10000);
-  var seen = {}; (ex.data || []).forEach(function (e) { seen[e.course_id + '|' + e.stem] = 1; });
-  var fresh = rows.filter(function (r) { return !seen[r.course_id + '|' + r.stem]; }), skipped = rows.length - fresh.length;
+  var codes = []; rows.forEach(function (r) { if (codes.indexOf(r.course_code) < 0) codes.push(r.course_code); });
+  var ex = await sb.from('questions').select('course_code,year,stem').in('course_code', codes).limit(20000);
+  var key = function (r) { return r.course_code + '|' + (r.year || 0) + '|' + r.stem; };
+  var seen = {}; (ex.data || []).forEach(function (e) { seen[key(e)] = 1; });
+  var fresh = rows.filter(function (r) { var k = key(r); if (seen[k]) return false; seen[k] = 1; return true; }), skipped = rows.length - fresh.length;
   for (var i = 0; i < fresh.length; i += 100) {
     var r = await sb.from('questions').insert(fresh.slice(i, i + 100));
-    if (r.error) { fail(r.error); return; }
+    if (r.error) { busy = false; fail(r.error); return; }
   }
   busy = false; adm.csv = null;
   say(fresh.length + ' questions added' + (skipped ? ', ' + skipped + ' skipped because they were already in the bank.' : '.'), true); render();
@@ -449,15 +469,34 @@ var V = {};
 V.setup = function () {
   return logo() + '<div class="card"><h2>One quick setup step</h2><div class="sub" style="margin-top:8px;font-size:14px">Open index.html, find the two lines near the top that say PASTE-PROJECT-URL-HERE and PASTE-ANON-OR-PUBLISHABLE-KEY-HERE, and paste your Supabase Project URL and public key between the quote marks. Then save and upload the file again.</div></div>';
 };
+var NOTES = [
+  ['With Spoudaz\u014d, your first class is sure.', 'Study to shew thyself approved unto God, a workman that needeth not to be ashamed, rightly dividing the word of truth.', '2 Timothy 2:15'],
+  ['5.0 starts from here.', 'As for these four children, God gave them knowledge and skill in all learning and wisdom.', 'Daniel 1:17'],
+  ['Past questions today, first class tomorrow.', 'In all matters of wisdom and understanding, he found them ten times better than all the magicians and astrologers in all his realm.', 'Daniel 1:20'],
+  ['Read it. Practise it. Pass it.', 'Wisdom is the principal thing; therefore get wisdom: and with all thy getting get understanding.', 'Proverbs 4:7'],
+  ['Be diligent. That is what Spoudaz\u014d means.', 'The heart of the prudent getteth knowledge; and the ear of the wise seeketh knowledge.', 'Proverbs 18:15'],
+  ['Show up daily. The streak will do the rest.', 'Whatsoever thy hand findeth to do, do it with thy might.', 'Ecclesiastes 9:10'],
+  ['One question at a time, one day at a time.', 'A wise man will hear, and will increase learning.', 'Proverbs 1:5'],
+  ['Your courses, notes and past questions in one place.', 'And whatsoever ye do, do it heartily, as to the Lord, and not unto men.', 'Colossians 3:23'],
+  ['Study smart. Revise often. Never cram.', 'For the Lord giveth wisdom: out of his mouth cometh knowledge and understanding.', 'Proverbs 2:6'],
+  ['Small study today, big result in the exam hall.', 'Commit thy works unto the Lord, and thy thoughts shall be established.', 'Proverbs 16:3']
+];
+var noteI = Math.floor((Date.now() - new Date(new Date().getFullYear(), 0, 0)) / 86400000) % NOTES.length;
+function greeting() { var g = new Date().getHours(); return g >= 5 && g < 12 ? 'Good morning' : g >= 12 && g < 17 ? 'Good afternoon' : g >= 17 && g < 21 ? 'Good evening' : 'Good night'; }
+function noteCard() {
+  var n = NOTES[noteI];
+  return '<button class="full" data-a="note" style="display:block;width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:2px 4px;text-align:left"><div style="font-size:15px;font-weight:800;line-height:1.35">' + esc(n[0]) + '</div><div class="sub" style="margin-top:5px;font-style:italic;line-height:1.45;font-size:12.5px">\u201c' + esc(n[1]) + '\u201d</div><div style="margin-top:4px;font-size:12px;font-weight:700;color:#2DD4BF">' + esc(n[2]) + '</div></button>';
+}
 V.auth = function () {
   var su = mode === 'signup';
-  return logo() + '<div class="sub" style="font-size:15px">Study until you are approved. Your textbooks, past questions and lecture notes in one place.</div>'
-    + '<div class="card" style="display:flex;flex-direction:column;gap:14px"><h2 style="font-size:18px">' + (su ? 'Create your account' : 'Log in') + '</h2>' + banner()
+  return logo() + noteCard()
+    + '<div class="card" style="display:flex;flex-direction:column;gap:14px;margin-top:18px"><h2 style="font-size:18px">' + (su ? 'Create your account' : 'Log in') + '</h2>' + banner()
     + (su ? '<label class="fld">Full name<input class="in" id="f_name" autocomplete="name"></label>' : '')
     + '<label class="fld">Email<input class="in" id="f_email" type="email" autocomplete="email"></label>'
     + '<label class="fld">Password<input class="in" id="f_pass" type="password" autocomplete="' + (su ? 'new-password' : 'current-password') + '" placeholder="At least 8 characters"></label>'
     + '<button class="btn" data-a="auth"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Please wait...' : (su ? 'Create account' : 'Log in')) + '</button></div>'
-    + '<div class="sub" style="text-align:center;font-size:14px">' + (su ? 'Already have an account?' : 'New to Spoudazō?') + ' <button class="link" data-a="mode">' + (su ? 'Log in' : 'Create an account') + '</button></div>';
+    + '<div class="sub" style="text-align:center;font-size:14px">' + (su ? 'Already have an account?' : 'New to Spoudazō?') + ' <button class="link" data-a="mode">' + (su ? 'Log in' : 'Create an account') + '</button></div>'
+    + '<div class="sub" style="text-align:center;font-size:12px;opacity:.8;padding:4px 12px">Study until you are approved. Your textbooks, past questions and lecture notes in one place.</div>';
 };
 V.onboard = function () {
   var seg = function (on) { return '<div style="flex:1;height:6px;border-radius:3px;background:' + (on ? '#2DD4BF' : 'var(--fill)') + '"></div>'; };
@@ -480,13 +519,13 @@ V.onboard = function () {
     + '<button class="btn" data-a="onbSave"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Saving...' : 'Finish setup') + '</button><button class="link" data-a="onb1">Back</button>';
 };
 V.home = function () {
-  var g = new Date().getHours(), gr = g < 12 ? 'Good morning' : g < 17 ? 'Good afternoon' : 'Good evening';
+  var gr = greeting();
   var withTopics = D.courses.filter(function (c) { return (D.prog[c.id] || {}).total; })[0];
   var go = withTopics || D.courses[0];
   var cont = go ? '<div class="card full"><div class="lbl">Continue studying</div><div style="font-size:20px;font-weight:800;margin-top:6px">' + esc(go.name) + '</div><div class="sub" style="margin-top:2px">' + (withTopics ? progLine(go) : 'Add your lecturer notes to begin') + '</div>' + progBar(go) + '<button class="btn" style="margin-top:14px" data-a="course" data-v="' + esc(go.id) + '">' + (withTopics ? 'Open course' : 'Add lecturer notes') + '</button></div>' : '<div class="card full"><h2>No courses yet</h2><div class="sub" style="margin-top:6px">Choose your courses to get started.</div><button class="btn" style="margin-top:12px" data-a="editCourses">Choose courses</button></div>';
   var colors = ['#4F8CFF', '#2DD4BF', '#B9A3FF', '#FF9A5C'];
   var rows = D.courses.map(function (c, i) { return '<button class="tap" style="padding:12px 0;border:0;background:none;border-radius:0;backdrop-filter:none;-webkit-backdrop-filter:none" data-a="course" data-v="' + esc(c.id) + '"><div style="display:flex;justify-content:space-between;font-size:14px"><span style="font-weight:600">' + esc(c.name) + '</span><span class="sub">' + progLine(c) + '</span></div><div class="bar"><b style="width:' + ((D.prog[c.id] || {}).total ? Math.round(D.prog[c.id].taught / D.prog[c.id].total * 100) : 0) + '%;background:' + colors[i % 4] + '"></b></div></button>'; }).join('');
-  return '<div class="top" style="padding:4px"><div><div class="sub" style="font-size:13px">' + gr + '</div><h1>' + esc((P.full_name || 'Student').split(' ')[0]) + '</h1></div><img class="av" src="' + ICON + '" alt=""></div>' + cont
+  return '<div class="top" style="padding:4px"><div><div class="sub" style="font-size:13px">' + gr + '</div><h1>' + esc((P.full_name || 'Student').split(' ')[0]) + '</h1></div><img class="av" src="' + ICON + '" alt=""></div>' + noteCard() + cont
     + '<div class="g2 full"><div class="card"><div class="lbl">Due today</div><div style="display:flex;gap:22px;margin-top:8px"><div><div style="font-size:28px;font-weight:800;color:#F2894F">' + D.due.cards + '</div><div class="sub">flashcards</div></div><div><div style="font-size:28px;font-weight:800;color:#8B6CF0">' + D.due.qs + '</div><div class="sub">past questions</div></div></div></div>'
     + '<div class="card" style="text-align:center"><div class="lbl" style="text-align:left">Streak</div><div style="width:64px;height:64px;border-radius:50%;margin:8px auto 4px;background:radial-gradient(circle at 35% 28%,#FFD2B3,#FFB38A 55%,#F29A6B);box-shadow:inset 0 5px 7px rgba(255,255,255,.65),inset 0 -7px 9px rgba(190,100,55,.5),0 8px 14px rgba(0,0,0,.25);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:800;color:#5A2A12">' + D.streak + '</div><div class="sub">' + (D.streak === 1 ? 'day' : 'days') + '</div></div></div>'
     + (D.courses.length ? '<div class="card full"><h2 style="margin-bottom:6px">My courses</h2>' + rows + '</div>' : '');
@@ -577,17 +616,18 @@ V.admin = function () {
   var h = '<div style="padding:4px"><div class="sub" style="font-size:13px">Administrator</div><h1>Admin</h1></div>' + tabs + banner();
   if (adm.tab === 'questions') {
     var mc = adm.qkind === 'mcq';
+    var codeList = Object.keys(adm.codes).sort().map(function (k) { return {id: k, label: adm.codes[k]}; });
     var kinds = '<div class="chips"><button class="chip' + (mc ? ' on' : '') + '" data-a="qkind" data-v="mcq">Multiple choice</button><button class="chip' + (!mc ? ' on' : '') + '" data-a="qkind" data-v="short">Fill in or short answer</button></div>';
     var csv = adm.csv;
     var csvInfo = csv ? '<div class="msg ok">Found ' + csv.rows.length + ' questions ready to import.</div>' + (csv.missing.length ? '<div class="msg">No matching course for: ' + esc(csv.missing.join(', ')) + '. Add the course in Schools and courses (put the code in the name, for example "PHY 131 Mechanics"), or pick a course below and read the file again.</div>' : '') + (csv.bad.length ? '<div class="msg">' + esc(csv.bad.slice(0, 3).join(' ')) + '</div>' : '') + (csv.rows.length ? '<button class="btn" data-a="importCSV"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Importing...' : 'Import ' + csv.rows.length + ' questions') + '</button>' : '') : '';
     return h + '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>Add a past question</h2>' + kinds
-      + '<label class="fld">Course<select class="in" id="q_course">' + opts(adm.crs, '', 'Choose a course') + '</select></label>'
+      + '<div class="lbl">Course</div>' + pickerHtml('q_course', codeList, 'Type a course code or title', adm.pk.q_course)
       + '<label class="fld">Topic<input class="in" id="q_topic"></label><label class="fld">School or exam body<input class="in" id="q_school"></label><label class="fld">Year<input class="in" id="q_year" type="number" inputmode="numeric"></label>'
       + '<label class="fld">Question<textarea class="in" id="q_stem" rows="3"></textarea></label>'
       + (mc ? ['A', 'B', 'C', 'D'].map(function (l) { return '<label class="fld">Option ' + l + '<input class="in" id="q_' + l + '"></label>'; }).join('') + '<label class="fld">Correct answer<select class="in" id="q_ans"><option>A</option><option>B</option><option>C</option><option>D</option></select></label>' : '<label class="fld">Answer<input class="in" id="q_ansT"></label>')
       + '<label class="fld">Explanation (optional)<textarea class="in" id="q_exp" rows="2"></textarea></label><button class="btn" data-a="addQ">Save question</button></div>'
       + '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>Add many at once</h2><div class="sub">Upload a CSV file with one question per row. Columns: course, topic, school, year, kind, question, options, answer, explanation. Separate the options with a | sign. Questions already in the bank are skipped.</div>'
-      + '<label class="fld">Course for every row (optional)<select class="in" id="csv_course">' + opts(adm.crs, adm.csvCourse || '', 'Match by the course column') + '</select></label>'
+      + '<div class="lbl">Course for every row (optional)</div>' + pickerHtml('csv_course', [{id: '', label: 'Match by the course column'}].concat(codeList), 'Type a course code or title', adm.pk.csv_course || '')
       + '<label class="fld">Choose a CSV file<input class="in" type="file" accept=".csv,text/csv" data-f="csv" style="padding:12px 14px;height:auto"></label>' + csvInfo + '</div>';
   }
   var open = function (k) { return adm.open[k] ? ' open' : ''; };
@@ -615,15 +655,16 @@ V.admin = function () {
   var cf = adm.cfac, hasLoose = adm.progs.some(function (p) { return !p.faculty_id; });
   var shown = adm.progs.filter(function (p) { return cf === '' ? true : cf === '__none' ? !p.faculty_id : p.faculty_id === cf; });
   var facName = function (id) { var f = adm.facs.filter(function (x) { return x.id === id; })[0]; return f ? f.name : 'No faculty'; };
-  var picks = shown.map(function (p) { return '<label class="row" style="min-height:48px"><input type="checkbox" data-f="csel" value="' + esc(p.id) + '"' + (adm.csel[p.id] ? ' checked' : '') + '><span style="flex:1;font-size:14px">' + esc(p.name) + (cf === '' ? ' <span class="sub">' + esc(facName(p.faculty_id)) + '</span>' : '') + '</span></label>'; }).join('');
+  var picks = shown.map(function (p) { return '<label class="row" data-t="' + esc((p.name + ' ' + facName(p.faculty_id)).toLowerCase()) + '" style="min-height:48px"><input type="checkbox" data-f="csel" value="' + esc(p.id) + '"' + (adm.csel[p.id] ? ' checked' : '') + '><span style="flex:1;font-size:14px">' + esc(p.name) + (cf === '' ? ' <span class="sub">' + esc(facName(p.faculty_id)) + '</span>' : '') + '</span></label>'; }).join('');
   var lvOpts = '<option value="">Any level</option>' + ['100', '200', '300', '400', '500', '600'].map(function (l) { return '<option' + (adm.clevel === l ? ' selected' : '') + '>' + l + '</option>'; }).join('');
   return h + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>1. Add a university</h2><label class="fld">Name<input class="in" id="a_uni"></label><label class="fld">Country<input class="in" id="a_country"></label><button class="btn" data-a="addUni">Add university</button></div>'
-    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>2. Add a faculty</h2><label class="fld">University<select class="in" id="a_fu">' + opts(adm.unis, oneUni, 'Choose a university') + '</select></label><label class="fld">Faculty name<input class="in" id="a_fac" placeholder="e.g. Basic Science"></label><button class="btn" data-a="addFac">Add faculty</button></div>'
-    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>3. Add a department</h2><label class="fld">Faculty<select class="in" id="a_pf">' + opts(facOpts, '', 'Choose a faculty') + '</select></label><label class="fld">Department name<input class="in" id="a_prog" placeholder="e.g. Medicine and Surgery"></label><button class="btn" data-a="addProg">Add department</button></div>'
+    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>2. Add a faculty</h2><div class="lbl">University</div>' + pickerHtml('a_fu', adm.unis.map(function (u) { return {id: u.id, label: u.name}; }), 'Type to search universities', adm.pk.a_fu || oneUni) + '<label class="fld">Faculty name<input class="in" id="a_fac" placeholder="e.g. Basic Science"></label><button class="btn" data-a="addFac">Add faculty</button></div>'
+    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>3. Add a department</h2><div class="lbl">Faculty</div>' + pickerHtml('a_pf', facOpts, 'Type to search faculties', adm.pk.a_pf) + '<label class="fld">Department name<input class="in" id="a_prog" placeholder="e.g. Medicine and Surgery"></label><button class="btn" data-a="addProg">Add department</button></div>'
     + '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>4. Add a course</h2><div class="sub">Type the course once, then tick every department that offers it.</div>'
     + '<label class="fld">Course name<input class="in" id="a_course" value="' + esc(adm.cname) + '" placeholder="e.g. PHY 131 General Physics I"></label>'
     + '<label class="fld">Level<select class="in" id="a_level">' + lvOpts + '</select></label>'
-    + '<label class="fld">Show departments from<select class="in" data-f="cfac">' + opts(facOpts.concat(hasLoose ? [{id: '__none', label: 'No faculty yet'}] : []), cf, 'All faculties') + '</select></label>'
+    + '<div class="lbl">Show departments from (optional)</div>' + pickerHtml('cfac', [{id: '', label: 'All faculties'}].concat(facOpts, hasLoose ? [{id: '__none', label: 'No faculty yet'}] : []), 'Type to search faculties', cf)
+    + '<input class="in" type="search" data-f="dsearch" placeholder="Search departments" autocomplete="off">'
     + '<div style="display:flex;gap:8px"><button class="ghost" style="flex:1;min-height:44px" data-a="selAll" data-v="1">Select all shown</button><button class="ghost" style="flex:1;min-height:44px" data-a="selAll" data-v="0">Clear</button></div>'
     + '<div style="max-height:280px;overflow:auto;border:1px solid var(--line);border-radius:14px;padding:0 12px">' + (picks || '<div class="sub" style="padding:14px 0">No departments here yet.</div>') + '</div>'
     + '<button class="btn" data-a="addCourse">Add course to ticked departments</button></div>'
@@ -643,6 +684,7 @@ document.addEventListener('click', async function (e) {
   if (b.closest('summary')) e.preventDefault();
   if (a === 'mode') { mode = mode === 'login' ? 'signup' : 'login'; msg = ''; render(); }
   else if (a === 'auth') await doAuth();
+  else if (a === 'note') { noteI = (noteI + 1) % NOTES.length; render(); }
   else if (a === 'lvl') { onb.level = v; render(); }
   else if (a === 'onb2') { await loadCrs(); onb.step = 2; msg = ''; render(); }
   else if (a === 'onb1') { onb.step = 1; msg = ''; render(); }
@@ -676,32 +718,42 @@ document.addEventListener('click', async function (e) {
   else if (a === 'qkind') { adm.qkind = v; render(); }
   else if (a === 'importCSV') await importCSV();
   else if (a === 'addUni') { var n = $('a_uni').value.trim(); if (!n) { say('Enter the university name.'); render(); return; } await admInsert('universities', {name: n, country: $('a_country').value.trim() || null}, 'University added.'); }
-  else if (a === 'addFac') { var fu = $('a_fu').value, fn = $('a_fac').value.trim(); if (!fu || !fn) { say('Choose a university and enter the faculty name.'); render(); return; } await admInsert('faculties', {university_id: fu, name: fn}, 'Faculty added.'); }
-  else if (a === 'addProg') { var pf = $('a_pf').value, pn = $('a_prog').value.trim(), fo = adm.facs.filter(function (x) { return x.id === pf; })[0]; if (!fo || !pn) { say('Choose a faculty and enter the department name.'); render(); return; } await admInsert('programs', {university_id: fo.university_id, faculty_id: pf, name: pn}, 'Department added.'); }
+  else if (a === 'addFac') { var fu = pkv('a_fu') || (adm.unis.length === 1 ? adm.unis[0].id : ''), fn = $('a_fac').value.trim(); if (!fu || !fn) { say('Choose a university and enter the faculty name.'); render(); return; } await admInsert('faculties', {university_id: fu, name: fn}, 'Faculty added.'); }
+  else if (a === 'addProg') { var pf = pkv('a_pf'), pn = $('a_prog').value.trim(), fo = adm.facs.filter(function (x) { return x.id === pf; })[0]; if (!fo || !pn) { say('Choose a faculty and enter the department name.'); render(); return; } await admInsert('programs', {university_id: fo.university_id, faculty_id: pf, name: pn}, 'Department added.'); }
   else if (a === 'addCourse') await admAddCourses();
   else if (a === 'ren') await admRename(b.dataset.t, v, b.dataset.n);
   else if (a === 'del') await admDelete(b.dataset.t, v, b.dataset.w);
-  else if (a === 'selAll') { document.querySelectorAll('input[data-f=csel]').forEach(function (x) { x.checked = v === '1'; adm.csel[x.value] = v === '1'; }); }
+  else if (a === 'pkSel') {
+    var pk = b.dataset.p; adm.pkEdit[pk] = false;
+    if (pk === 'cfac') { saveDraft(); adm.cfac = v; render(); }
+    else { adm.pk[pk] = v; pkRedraw(pk); }
+  }
+  else if (a === 'pkEdit') { adm.pkEdit[b.dataset.p] = true; pkRedraw(b.dataset.p); var si = document.querySelector('[data-pk="' + b.dataset.p + '"] input'); if (si) si.focus(); }
+  else if (a === 'selAll') { document.querySelectorAll('input[data-f=csel]').forEach(function (x) { var rw = x.closest('.row'); if (rw && rw.style.display === 'none') return; x.checked = v === '1'; adm.csel[x.value] = v === '1'; }); }
   else if (a === 'addQ') {
-    var mcq = adm.qkind === 'mcq', course = $('q_course').value, stem = $('q_stem').value.trim();
+    var mcq = adm.qkind === 'mcq', course = adm.pk.q_course, stem = $('q_stem').value.trim();
     var op = mcq ? ['A', 'B', 'C', 'D'].map(function (l) { return $('q_' + l).value.trim(); }) : null;
     if (!course || !stem || (mcq && op.some(function (x) { return !x; }))) { say(mcq ? 'Choose a course and fill in the question and all four options.' : 'Choose a course and fill in the question.'); render(); return; }
     var yr = parseInt($('q_year').value, 10);
-    await admInsert('questions', {course_id: course, topic: $('q_topic').value.trim() || null, school: $('q_school').value.trim() || null, year: isNaN(yr) ? null : yr, kind: mcq ? 'mcq' : 'short', stem: stem, options: op, answer: (mcq ? $('q_ans').value : $('q_ansT').value.trim()) || null, explanation: $('q_exp').value.trim() || null}, 'Question saved.');
+    await admInsert('questions', {course_code: course, topic: $('q_topic').value.trim() || null, school: $('q_school').value.trim() || null, year: isNaN(yr) ? null : yr, kind: mcq ? 'mcq' : 'short', stem: stem, options: op, answer: (mcq ? $('q_ans').value : $('q_ansT').value.trim()) || null, explanation: $('q_exp').value.trim() || null}, 'Question saved.');
   }
 });
 document.addEventListener('toggle', function (e) { var d = e.target; if (d && d.tagName === 'DETAILS' && d.dataset.k) adm.open[d.dataset.k] = d.open; }, true);
-document.addEventListener('input', function (e) { if (e.target && e.target.id === 'ans_in') pr.typed = e.target.value; });
+document.addEventListener('input', function (e) {
+  var t = e.target; if (!t) return;
+  if (t.id === 'ans_in') pr.typed = t.value;
+  else if (t.dataset && t.dataset.f === 'pks') { var box = document.querySelector('[data-pkl="' + t.dataset.p + '"]'); if (box) box.innerHTML = pkItems(t.dataset.p, t.value); }
+  else if (t.dataset && t.dataset.f === 'dsearch') { var w = t.value.toLowerCase().split(/\s+/).filter(Boolean); document.querySelectorAll('label.row[data-t]').forEach(function (r) { r.style.display = w.every(function (x) { return r.dataset.t.indexOf(x) > -1; }) ? '' : 'none'; }); }
+});
 document.addEventListener('change', async function (e) {
   var f = e.target.dataset && e.target.dataset.f; if (!f) return;
   if (f === 'uni') { onb.uni = e.target.value; onb.prog = ''; onb.fac = ''; onb.facs = []; onb.progs = []; if (onb.uni) await loadProgs(); render(); }
   else if (f === 'fac') { onb.fac = e.target.value; onb.prog = ''; render(); }
-  else if (f === 'cfac') { saveDraft(); adm.cfac = e.target.value; render(); }
   else if (f === 'prog') { onb.prog = e.target.value; render(); }
   else if (f === 'crs') { onb.sel[e.target.value] = e.target.checked; render(); }
   else if (f === 'csv') {
     var file = e.target.files && e.target.files[0]; if (!file) return;
-    adm.csvCourse = $('csv_course') ? $('csv_course').value : '';
+    adm.csvCourse = adm.pk.csv_course || '';
     var text = await file.text(); adm.csv = readCSV(text, adm.csvCourse || ''); msg = ''; render();
   }
 });

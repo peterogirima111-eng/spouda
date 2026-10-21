@@ -106,7 +106,7 @@ var LADDER = [1, 3, 7, 14, 30, 60];
 var sb, U = null, P = null, isAdmin = false, view = 'auth', mode = 'login', msg = '', msgOk = false, busy = false;
 var D = {courses: [], due: {cards: 0, qs: 0}, prog: {}, streak: 0}, cur = null, mats = [];
 var onb = {step: 1, unis: [], facs: [], progs: [], crs: [], uni: '', fac: '', prog: '', level: '300', sel: {}};
-var adm = {tab: 'structure', unis: [], facs: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, csel: {}, cfac: '', cname: '', clevel: '', pk: {}, pkEdit: {}, lists: {}, codes: {}};
+var adm = {tab: 'structure', unis: [], facs: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, csel: {}, cfac: '', cname: '', clevel: '', pk: {}, pkEdit: {}, lists: {}, codes: {}, ai: null, aiBusy: ''};
 var pr = {mode: 'mixed', course: 'all', focus: 'weak', n: 20, pool: null, items: [], i: 0, res: [], sel: null, typed: '', shown: false, t0: 0, noSave: false, err: ''};
 
 function $(id) { return document.getElementById(id); }
@@ -647,9 +647,60 @@ V.me = function () {
     + '<div class="card"><div class="lbl" style="margin-bottom:8px">Appearance</div><div class="chips">' + th + '</div><div class="sub" style="margin-top:8px">Auto follows your phone or computer setting.</div></div>'
     + '<button class="ghost" data-a="editCourses">Change school or courses</button>' + (isAdmin ? '<button class="ghost" data-a="tab" data-v="admin">Open Admin</button>' : '') + '<button class="ghost danger" data-a="logout">Log out</button>';
 };
+/* ---------- AI check (admin) ---------- */
+async function aiRun(kind) {
+  if (adm.aiBusy) return;
+  adm.aiBusy = kind; adm.ai = null; msg = ''; render();
+  try {
+    var r = await sb.functions.invoke('ai-router', {body: {action: kind}});
+    if (r.error) {
+      var m = r.error.message || 'The router did not answer.';
+      try { var j = await r.error.context.json(); if (j && j.error) m = j.error; } catch (_) {}
+      say(m);
+    } else { adm.ai = {kind: kind, rows: (r.data && r.data.providers) || []}; }
+  } catch (e) { say((e && e.message) || 'Could not reach ai-router.'); }
+  adm.aiBusy = ''; render();
+}
+function aiHint(s) {
+  s = String(s);
+  if (s === '401' || s === '403') return 'The key is wrong, expired or not allowed. Create a new key and save it again.';
+  if (s === '404') return 'The model name is wrong for this provider. Change its _MODEL secret.';
+  if (s === '400' || s === '422') return 'The provider rejected the request. Usually the model name is wrong.';
+  if (s === '429') return 'Out of free quota, or asked too fast. Try again later.';
+  if (s === 'no reply') return 'No answer in time. The provider may be down or slow.';
+  if (s === 'empty answer') return 'The provider answered with nothing. Try another model.';
+  if (s === 'not set up') return 'Missing setting (for Cloudflare, the account ID).';
+  return '';
+}
+function aiHtml() {
+  var b = adm.aiBusy;
+  var btns = '<div style="display:flex;gap:10px"><button class="ghost" style="flex:1" data-a="aiRun" data-v="status"' + (b ? ' disabled' : '') + '>' + (b === 'status' ? 'Checking...' : 'Check saved keys') + '</button><button class="btn" style="flex:1.2" data-a="aiRun" data-v="test"' + (b ? ' disabled' : '') + '>' + (b === 'test' ? 'Testing...' : 'Test every key') + '</button></div>';
+  var info = '<div class="sub">Check saved keys shows which secrets exist. Test every key sends one tiny question to each provider and model, so wrong keys and wrong model names show up here. It can take up to a minute. Keys are never shown.</div>';
+  var out = '';
+  if (adm.ai) {
+    var test = adm.ai.kind === 'test';
+    var rows = adm.ai.rows.slice().sort(function (x, y) { return (y.key_saved ? 1 : 0) - (x.key_saved ? 1 : 0); });
+    out = rows.map(function (p) {
+      var state, col = '';
+      if (!p.key_saved) { state = 'No key saved'; col = ' style="opacity:.55"'; }
+      else if (!test) state = p.resting_seconds ? 'Key saved, resting ' + p.resting_seconds + 's' : 'Key saved';
+      else if (p.ok) state = 'Working';
+      else state = 'Failed (' + p.status + ')';
+      var colr = test && p.key_saved ? (p.ok ? 'var(--okc)' : 'var(--err)') : 'inherit';
+      var det = '';
+      if (test && p.results) det = p.results.map(function (x) { return esc(x.model) + ': ' + (x.ok ? 'OK' : 'failed ' + esc(x.status)); }).join('<br>');
+      else if (!test && p.key_saved) det = esc((p.models || []).join(', '));
+      var hint = test && p.key_saved && !p.ok ? aiHint(p.status) : '';
+      return '<div' + col + ' style="padding:10px 0;border-top:1px solid var(--line)"><div style="display:flex;gap:8px"><span style="flex:1;font-weight:700">' + esc(p.name) + ' <span class="sub" style="font-weight:500">' + esc(p.pool) + '</span></span><span style="font-weight:700;color:' + colr + '">' + state + '</span></div>'
+        + (det ? '<div class="sub" style="margin-top:4px;word-break:break-word">' + det + '</div>' : '') + (hint ? '<div class="sub" style="margin-top:4px">' + hint + '</div>' : '') + '</div>';
+    }).join('');
+  }
+  return '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>AI check</h2>' + info + btns + out + '</div>';
+}
 V.admin = function () {
-  var tabs = '<div class="chips"><button class="chip' + (adm.tab === 'structure' ? ' on' : '') + '" data-a="admTab" data-v="structure">Schools and courses</button><button class="chip' + (adm.tab === 'questions' ? ' on' : '') + '" data-a="admTab" data-v="questions">Question bank</button></div>';
+  var tabs = '<div class="chips"><button class="chip' + (adm.tab === 'structure' ? ' on' : '') + '" data-a="admTab" data-v="structure">Schools and courses</button><button class="chip' + (adm.tab === 'questions' ? ' on' : '') + '" data-a="admTab" data-v="questions">Question bank</button><button class="chip' + (adm.tab === 'ai' ? ' on' : '') + '" data-a="admTab" data-v="ai">AI check</button></div>';
   var h = '<div style="padding:4px"><div class="sub" style="font-size:13px">Administrator</div><h1>Admin</h1></div>' + tabs + banner();
+  if (adm.tab === 'ai') return h + aiHtml();
   if (adm.tab === 'questions') {
     var mc = adm.qkind === 'mcq';
     var codeList = Object.keys(adm.codes).sort().map(function (k) { return {id: k, label: adm.codes[k]}; });
@@ -755,6 +806,7 @@ document.addEventListener('click', async function (e) {
   else if (a === 'review') { var m = pr.res.filter(function (r) { return !r.ok; }).map(function (r) { return r.it; }); if (m.length) startRun(m, true); }
   else if (a === 'done') { await loadHome(); view = 'home'; msg = ''; render(); window.scrollTo(0, 0); }
   else if (a === 'admTab') { adm.tab = v; msg = ''; render(); }
+  else if (a === 'aiRun') await aiRun(v);
   else if (a === 'qkind') { adm.qkind = v; render(); }
   else if (a === 'importCSV') await importCSV();
   else if (a === 'addUni') { var n = $('a_uni').value.trim(); if (!n) { say('Enter the university name.'); render(); return; } await admInsert('universities', {name: n, country: $('a_country').value.trim() || null}, 'University added.'); }

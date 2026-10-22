@@ -105,6 +105,8 @@ var LADDER = [1, 3, 7, 14, 30, 60];
 
 var sb, U = null, P = null, isAdmin = false, view = 'auth', mode = 'login', msg = '', msgOk = false, busy = false;
 var D = {courses: [], due: {cards: 0, qs: 0}, prog: {}, streak: 0}, cur = null, mats = [];
+var keepEmail = '', recovering = /[#&?]type=recovery/.test(location.hash || ''), linkBad = /error_code=|error=access_denied/.test(location.hash || '');
+var lib = {books: [], chs: {}, busy: false, log: '', pct: 0};
 var onb = {step: 1, unis: [], facs: [], progs: [], crs: [], uni: '', fac: '', prog: '', level: '300', sel: {}};
 var adm = {tab: 'structure', unis: [], facs: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, csel: {}, cfac: '', cname: '', clevel: '', pk: {}, pkEdit: {}, lists: {}, codes: {}, ai: null, aiBusy: ''};
 var pr = {mode: 'mixed', course: 'all', focus: 'weak', n: 20, pool: null, items: [], i: 0, res: [], sel: null, typed: '', shown: false, t0: 0, noSave: false, err: ''};
@@ -148,9 +150,20 @@ if (window.matchMedia) { try { window.matchMedia('(prefers-color-scheme: light)'
 async function boot() {
   if (SUPABASE_URL.indexOf('PASTE') === 0 || SUPABASE_KEY.indexOf('PASTE') === 0) { view = 'setup'; render(); return; }
   sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-  sb.auth.onAuthStateChange(function (ev) { if (ev === 'SIGNED_OUT') { U = null; P = null; isAdmin = false; view = 'auth'; render(); } });
+  sb.auth.onAuthStateChange(function (ev, sess) {
+    if (ev === 'SIGNED_OUT') { U = null; P = null; isAdmin = false; recovering = false; view = 'auth'; render(); }
+    else if (ev === 'PASSWORD_RECOVERY') { recovering = true; if (sess) U = sess.user; view = 'reset'; msg = ''; render(); }
+  });
   var r = await sb.auth.getSession();
-  if (r.data && r.data.session) { U = r.data.session.user; await afterLogin(); } else { view = 'auth'; render(); }
+  if (r.data && r.data.session) {
+    U = r.data.session.user;
+    if (recovering) { view = 'reset'; render(); return; }
+    await afterLogin();
+  } else {
+    view = 'auth';
+    if (linkBad || recovering) { mode = 'forgot'; say('That reset link has expired or was already used. Enter your email to get a new one.'); }
+    render();
+  }
 }
 async function afterLogin() {
   var a = await sb.from('profiles').select('*, universities(name), programs(name)').eq('id', U.id).maybeSingle();
@@ -160,7 +173,28 @@ async function afterLogin() {
   if (!P.university_id || !P.program_id) { await startOnboard(); return; }
   await loadHome(); view = 'home'; msg = ''; render();
 }
+async function doForgot() {
+  var em = $('f_email').value.trim(); keepEmail = em;
+  if (!em) { say('Enter your email address.'); render(); return; }
+  busy = true; msg = ''; render();
+  var r = await sb.auth.resetPasswordForEmail(em, {redirectTo: location.origin + location.pathname});
+  busy = false;
+  if (r.error) { fail(r.error); return; }
+  say('If that email has an account, a reset link is on its way. Open it on this device, then choose a new password. Check your spam folder too.', true); render();
+}
+async function savePw() {
+  var a = $('f_pw1').value, b = $('f_pw2').value;
+  if (a.length < 8) { say('Use at least 8 characters.'); render(); return; }
+  if (a !== b) { say('The two passwords do not match.'); render(); return; }
+  busy = true; msg = ''; render();
+  var r = await sb.auth.updateUser({password: a}); busy = false;
+  if (r.error) { fail(r.error); return; }
+  recovering = false; linkBad = false; try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  var s = await sb.auth.getSession(); if (s.data && s.data.session) U = s.data.session.user;
+  await afterLogin(); say('Your password has been changed.', true); render();
+}
 async function doAuth() {
+  if (mode === 'forgot') { await doForgot(); return; }
   var em = $('f_email').value.trim(), pw = $('f_pass').value, nm = mode === 'signup' ? $('f_name').value.trim() : '';
   if (!em || !pw || (mode === 'signup' && !nm)) { say('Please fill in every field.'); render(); return; }
   busy = true; msg = ''; render();
@@ -493,6 +527,160 @@ async function importCSV() {
 }
 
 /* ---------- screens ---------- */
+/* ---------- textbook library (admin only) ---------- */
+async function loadLib() {
+  var a = await sb.from('textbooks').select('id,title,author,edition,volume,course_id,created_at').order('created_at', {ascending: false});
+  var b = await sb.from('textbook_chapters').select('id,textbook_id,chapter_no,title,region,page_start,page_end,text_status,size_bytes').order('chapter_no');
+  if (a.error || b.error) say('The library tables are not ready: ' + (a.error || b.error).message);
+  lib.books = a.data || []; lib.chs = {};
+  (b.data || []).forEach(function (c) { (lib.chs[c.textbook_id] = lib.chs[c.textbook_id] || []).push(c); });
+}
+function libLog(t, p) {
+  lib.log = t; if (p != null) lib.pct = p;
+  var l = $('lib_log'), b = $('lib_bar'), w = $('lib_wrap');
+  if (w) w.hidden = false; if (l) l.textContent = t; if (b) b.style.width = lib.pct + '%';
+}
+function libKey(k) { return String(k || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''); }
+function libGet(o, keys) { for (var i = 0; i < keys.length; i++) { if (o[keys[i]]) return o[keys[i]]; } return ''; }
+function libSafe(n) { return String(n).replace(/[^A-Za-z0-9._-]+/g, '_'); }
+function libPlan(pdfs, rows) {
+  var idx = {};
+  if (rows && rows.length > 1) {
+    var hd = rows[0].map(libKey);
+    rows.slice(1).forEach(function (r) {
+      var o = {}; hd.forEach(function (k, i) { o[k] = String(r[i] == null ? '' : r[i]).trim(); });
+      var f = libGet(o, ['file', 'filename', 'file_name', 'pdf', 'pdf_file', 'path']);
+      if (f) idx[f.split('/').pop().toLowerCase()] = o;
+    });
+  }
+  var out = pdfs.map(function (n) {
+    var base = n.split('/').pop(), o = idx[base.toLowerCase()] || {};
+    var m = base.replace(/\.pdf$/i, '').match(/^(\d{1,3})[\s._-]*(.*)$/);
+    var no = parseInt(libGet(o, ['chapter_no', 'chapter_number', 'chapter', 'no', 'number', 'ch', 'num']), 10);
+    if (isNaN(no)) no = m ? parseInt(m[1], 10) : null;
+    var title = libGet(o, ['title', 'chapter_title', 'chapter_name', 'heading', 'name']) || (isNaN(+o.chapter) ? o.chapter : '') || (m ? m[2] : base.replace(/\.pdf$/i, '')).replace(/_+/g, ' ').trim() || base;
+    return {name: n, no: no, title: title, region: libGet(o, ['region', 'section', 'part', 'unit']) || null,
+      page_start: parseInt(libGet(o, ['page_start', 'start_page', 'start', 'from_page', 'from']), 10) || null,
+      page_end: parseInt(libGet(o, ['page_end', 'end_page', 'end', 'to_page', 'to']), 10) || null};
+  });
+  out.sort(function (a, b) { return ((a.no == null ? 9999 : a.no) - (b.no == null ? 9999 : b.no)) || a.name.localeCompare(b.name); });
+  return out;
+}
+async function libPdfJs() {
+  if (window.pdfjsLib) return;
+  await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+  try { var wr = await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'); window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(await wr.blob()); }
+  catch (e2) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }
+}
+async function libExtract(blob, ch, chapterId, bookId, onPage) {
+  await libPdfJs();
+  var del = await sb.from('textbook_chunks').delete().eq('chapter_id', chapterId);
+  if (del.error) throw del.error;
+  var pdf = await window.pdfjsLib.getDocument({data: await blob.arrayBuffer()}).promise;
+  var rows = [], buf = '', first = null, last = null, total = 0, base = ch.page_start || 1;
+  var label = (ch.no != null ? 'Chapter ' + ch.no + ': ' : '') + ch.title;
+  function flush() {
+    if (buf.trim()) rows.push({textbook_id: bookId, chapter_id: chapterId, chapter: label, heading: ch.region || ch.title, page_start: first, page_end: last, content: buf.trim()});
+    buf = ''; first = null;
+  }
+  for (var i = 1; i <= pdf.numPages; i++) {
+    var pg = await pdf.getPage(i), tc = await pg.getTextContent();
+    var tx = tc.items.map(function (x) { return x.str; }).join(' ').replace(/\s+/g, ' ').trim();
+    total += tx.length; if (onPage) onPage(i, pdf.numPages);
+    if (!tx) continue;
+    var no = base + i - 1;
+    if (first == null) first = no;
+    last = no; buf += (buf ? '\n\n' : '') + tx;
+    if (buf.length > 1800) flush();
+  }
+  flush();
+  try { pdf.destroy(); } catch (e) {}
+  for (var j = 0; j < rows.length; j += 40) {
+    var ins = await sb.from('textbook_chunks').insert(rows.slice(j, j + 40));
+    if (ins.error) throw ins.error;
+  }
+  return {chunks: rows.length, status: total < 80 ? 'no_text' : 'done'};
+}
+async function libUpload() {
+  if (lib.busy) return;
+  var title = ($('lib_title').value || '').trim(), zf = $('lib_zip').files && $('lib_zip').files[0];
+  if (!title || !zf) { say('Enter the textbook title and choose the chapter zip file.'); render(); return; }
+  var meta = {title: title, author: ($('lib_author').value || '').trim() || null, edition: ($('lib_edition').value || '').trim() || null, volume: ($('lib_volume').value || '').trim() || null, course_id: pkv('lib_course') || null};
+  lib.busy = true; lib.log = 'Opening the zip file...'; lib.pct = 2; msg = ''; render();
+  var ok = 0, bad = 0, noText = 0;
+  try {
+    if (!window.JSZip) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
+    var zip = await window.JSZip.loadAsync(zf);
+    var names = Object.keys(zip.files).filter(function (n) { return !zip.files[n].dir && n.indexOf('__MACOSX') < 0 && n.split('/').pop().charAt(0) !== '.'; });
+    var pdfs = names.filter(function (n) { return /\.pdf$/i.test(n); }), csvName = names.filter(function (n) { return /\.csv$/i.test(n); })[0];
+    if (!pdfs.length) throw new Error('No PDF files were found inside that zip.');
+    var chapters = libPlan(pdfs, csvName ? parseCSV(await zip.file(csvName).async('string')) : null);
+    var ex = lib.books.filter(function (b) { return String(b.title).toLowerCase() === title.toLowerCase(); })[0], bookId;
+    if (ex) bookId = ex.id;
+    else {
+      bookId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+      meta.id = bookId; meta.storage_path = bookId + '/';
+      var bi = await sb.from('textbooks').insert(meta);
+      if (bi.error) throw bi.error;
+    }
+    for (var i = 0; i < chapters.length; i++) {
+      var ch = chapters[i], n = chapters.length, p0 = 5 + 95 * i / n, span = 95 / n;
+      try {
+        libLog('Chapter ' + (i + 1) + ' of ' + n + ': uploading "' + ch.title + '"...', p0);
+        var blob = await zip.file(ch.name).async('blob');
+        var path = bookId + '/' + libSafe(ch.name.split('/').pop());
+        var up = await sb.storage.from('textbooks').upload(path, blob, {upsert: true, contentType: 'application/pdf'});
+        if (up.error) throw up.error;
+        var cr = await sb.from('textbook_chapters').upsert({textbook_id: bookId, chapter_no: ch.no, title: ch.title, region: ch.region, page_start: ch.page_start, page_end: ch.page_end, storage_path: path, size_bytes: blob.size, text_status: 'pending'}, {onConflict: 'textbook_id,storage_path'}).select('id').single();
+        if (cr.error) throw cr.error;
+        var ex2 = await libExtract(blob, ch, cr.data.id, bookId, function (pg, tot) { libLog('Chapter ' + (i + 1) + ' of ' + n + ': reading page ' + pg + ' of ' + tot + '...', p0 + span * (0.3 + 0.7 * pg / tot)); });
+        var st = await sb.from('textbook_chapters').update({text_status: ex2.status}).eq('id', cr.data.id);
+        if (st.error) throw st.error;
+        if (ex2.status === 'done') ok++; else noText++;
+      } catch (e) {
+        if (/row-level security|permission|not authorized|JWT/i.test(String(e && e.message))) throw e;
+        bad++; libLog('Chapter ' + (i + 1) + ' failed: ' + ((e && e.message) || 'unknown error') + '. Continuing...', p0 + span);
+      }
+    }
+    lib.busy = false; lib.pct = 100;
+    await loadLib();
+    lib.log = '';
+    say('Finished: ' + plural(ok, 'chapter') + ' ready to search' + (noText ? ', ' + plural(noText, 'chapter') + ' with no readable text (scanned pages)' : '') + (bad ? ', ' + plural(bad, 'chapter') + ' failed. Upload the same zip again to retry them.' : '.'), !bad); render();
+  } catch (e) { lib.busy = false; lib.log = ''; fail(e); }
+}
+async function libDel(id) {
+  var b = lib.books.filter(function (x) { return x.id === id; })[0]; if (!b) return;
+  if (!window.confirm('Delete "' + b.title + '" with all its chapters and searchable text? This cannot be undone.')) return;
+  var paths = [];
+  var a = await sb.from('textbook_chapters').select('storage_path').eq('textbook_id', id);
+  (a.data || []).forEach(function (c) { if (c.storage_path) paths.push(c.storage_path); });
+  if (paths.length) await sb.storage.from('textbooks').remove(paths);
+  var r1 = await sb.from('textbook_chunks').delete().eq('textbook_id', id); if (r1.error) { fail(r1.error); return; }
+  var r2 = await sb.from('textbook_chapters').delete().eq('textbook_id', id); if (r2.error) { fail(r2.error); return; }
+  var r3 = await sb.from('textbooks').delete().eq('id', id); if (r3.error) { fail(r3.error); return; }
+  await loadLib(); say('Textbook deleted.', true); render();
+}
+function libHtml() {
+  var run = lib.busy, STAT = {done: 'Searchable', no_text: 'No readable text', pending: 'Pending', error: 'Error'};
+  var h = '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>Upload a textbook</h2><div class="sub">Choose the zip of chapter PDFs (with its manifest CSV if you have one). Each chapter is stored privately and its text is made searchable. Students never see these files. Uploading the same title again resumes or repairs it.</div>'
+    + '<label class="fld">Title<input class="in" id="lib_title" placeholder="Human Anatomy, Vol 1"></label>'
+    + '<label class="fld">Author<input class="in" id="lib_author" placeholder="B D Chaurasia"></label>'
+    + '<label class="fld">Edition<input class="in" id="lib_edition"></label>'
+    + '<label class="fld">Volume<input class="in" id="lib_volume" placeholder="Upper limb and thorax"></label>'
+    + '<div class="lbl">Course (optional)</div>' + pickerHtml('lib_course', adm.crs || [], 'Type a course code or title', adm.pk.lib_course)
+    + '<label class="fld">Chapter zip file<input class="in" type="file" id="lib_zip" accept=".zip,application/zip,application/x-zip-compressed" style="padding:12px 14px;height:auto"></label>'
+    + '<button class="btn" data-a="libUpload"' + (run ? ' disabled' : '') + '>' + (run ? 'Working, keep this page open...' : 'Upload and process') + '</button>'
+    + '<div id="lib_wrap"' + (run || lib.log ? '' : ' hidden') + '><div class="bar"><b id="lib_bar" style="width:' + lib.pct + '%"></b></div><div class="sub" id="lib_log" style="margin-top:8px">' + esc(lib.log) + '</div></div></div>';
+  var list = lib.books.map(function (b) {
+    var cs = (lib.chs[b.id] || []).slice().sort(function (x, y) { return (x.chapter_no == null ? 9999 : x.chapter_no) - (y.chapter_no == null ? 9999 : y.chapter_no); });
+    var ready = cs.filter(function (c) { return c.text_status === 'done'; }).length;
+    var rows = cs.map(function (c) {
+      return '<div class="row" style="min-height:48px"><div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700">' + (c.chapter_no != null ? c.chapter_no + '. ' : '') + esc(c.title) + '</div><div class="sub">' + (c.region ? esc(c.region) + ' · ' : '') + (c.page_start ? 'pages ' + c.page_start + (c.page_end ? '-' + c.page_end : '') + ' · ' : '') + esc(STAT[c.text_status] || c.text_status || '') + '</div></div></div>';
+    }).join('');
+    return '<details class="card full" data-k="lib_' + esc(b.id) + '"' + (adm.open['lib_' + b.id] ? ' open' : '') + '><summary style="display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer"><span style="flex:1;font-weight:700">' + esc(b.title) + '<span class="sub" style="display:block;font-weight:500">' + (b.author ? esc(b.author) + ' · ' : '') + (b.volume ? esc(b.volume) + ' · ' : '') + plural(cs.length, 'chapter') + ', ' + ready + ' searchable</span></span><button class="link danger" data-a="libDel" data-v="' + esc(b.id) + '">Delete</button></summary>' + (rows || '<div class="sub" style="padding:8px 0">No chapters yet.</div>') + '</details>';
+  }).join('');
+  return h + banner() + '<div class="lbl" style="padding:8px 4px 0">Your textbooks</div>' + (list || '<div class="sub" style="padding:4px">No textbooks yet.</div>');
+}
 function nav() {
   var items = [['home', 'Home', '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>'], ['courses', 'Courses', '<path d="M4 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4z"/><path d="M20 5h-3a3 3 0 0 0-3 3"/><path d="M20 5v13h-3"/>'], ['practice', 'Practice', '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2"/>'], ['me', 'Me', '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>']];
   if (isAdmin) items.push(['admin', 'Admin', '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>']);
@@ -524,15 +712,24 @@ function noteCard() {
   return '<button class="full" data-a="note" style="display:block;width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:2px 4px;text-align:left"><div style="font-size:15px;font-weight:800;line-height:1.35">' + esc(n[0]) + '</div><div class="sub" style="margin-top:5px;font-style:italic;line-height:1.45;font-size:12.5px">\u201c' + esc(n[1]) + '\u201d</div><div style="margin-top:4px;font-size:12px;font-weight:700;color:#2DD4BF">' + esc(n[2]) + '</div></button>';
 }
 V.auth = function () {
-  var su = mode === 'signup';
+  var su = mode === 'signup', fg = mode === 'forgot';
   return logo() + noteCard()
-    + '<div class="card" style="display:flex;flex-direction:column;gap:14px;margin-top:18px"><h2 style="font-size:18px">' + (su ? 'Create your account' : 'Log in') + '</h2>' + banner()
+    + '<div class="card" style="display:flex;flex-direction:column;gap:14px;margin-top:18px"><h2 style="font-size:18px">' + (fg ? 'Reset your password' : (su ? 'Create your account' : 'Log in')) + '</h2>' + banner()
+    + (fg ? '<div class="sub" style="font-size:13.5px">Enter the email you signed up with. We will send you a link to choose a new password.</div>' : '')
     + (su ? '<label class="fld">Full name<input class="in" id="f_name" autocomplete="name"></label>' : '')
-    + '<label class="fld">Email<input class="in" id="f_email" type="email" autocomplete="email"></label>'
-    + '<label class="fld">Password<input class="in" id="f_pass" type="password" autocomplete="' + (su ? 'new-password' : 'current-password') + '" placeholder="At least 8 characters"></label>'
-    + '<button class="btn" data-a="auth"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Please wait...' : (su ? 'Create account' : 'Log in')) + '</button></div>'
-    + '<div class="sub" style="text-align:center;font-size:14px">' + (su ? 'Already have an account?' : 'New to Spoudazō?') + ' <button class="link" data-a="mode">' + (su ? 'Log in' : 'Create an account') + '</button></div>'
+    + '<label class="fld">Email<input class="in" id="f_email" type="email" autocomplete="email" value="' + esc(keepEmail) + '"></label>'
+    + (fg ? '' : '<label class="fld">Password<input class="in" id="f_pass" type="password" autocomplete="' + (su ? 'new-password' : 'current-password') + '" placeholder="At least 8 characters"></label>')
+    + '<button class="btn" data-a="auth"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Please wait...' : (fg ? 'Send reset link' : (su ? 'Create account' : 'Log in'))) + '</button>'
+    + (mode === 'login' ? '<div style="text-align:center;margin-top:-6px"><button class="link" data-a="forgot">Forgot password?</button></div>' : '') + '</div>'
+    + '<div class="sub" style="text-align:center;font-size:14px">' + (fg ? 'Remembered it?' : (su ? 'Already have an account?' : 'New to Spoudaz\u014d?')) + ' <button class="link" data-a="mode">' + (fg || su ? 'Log in' : 'Create an account') + '</button></div>'
     + '<div class="sub" style="text-align:center;font-size:12px;opacity:.8;padding:4px 12px">Study until you are approved. Your textbooks, past questions and lecture notes in one place.</div>';
+};
+V.reset = function () {
+  return logo() + '<div class="card" style="display:flex;flex-direction:column;gap:14px;margin-top:18px"><h2 style="font-size:18px">Choose a new password</h2>' + banner()
+    + '<label class="fld">New password<input class="in" id="f_pw1" type="password" autocomplete="new-password" placeholder="At least 8 characters"></label>'
+    + '<label class="fld">Confirm new password<input class="in" id="f_pw2" type="password" autocomplete="new-password"></label>'
+    + '<button class="btn" data-a="savePw"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Please wait...' : 'Save new password') + '</button></div>'
+    + '<div class="sub" style="text-align:center"><button class="link" data-a="logout">Cancel</button></div>';
 };
 V.onboard = function () {
   var seg = function (on) { return '<div style="flex:1;height:6px;border-radius:3px;background:' + (on ? '#2DD4BF' : 'var(--fill)') + '"></div>'; };
@@ -698,9 +895,10 @@ function aiHtml() {
   return '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>AI check</h2>' + info + btns + out + '</div>';
 }
 V.admin = function () {
-  var tabs = '<div class="chips"><button class="chip' + (adm.tab === 'structure' ? ' on' : '') + '" data-a="admTab" data-v="structure">Schools and courses</button><button class="chip' + (adm.tab === 'questions' ? ' on' : '') + '" data-a="admTab" data-v="questions">Question bank</button><button class="chip' + (adm.tab === 'ai' ? ' on' : '') + '" data-a="admTab" data-v="ai">AI check</button></div>';
+  var tabs = '<div class="chips"><button class="chip' + (adm.tab === 'structure' ? ' on' : '') + '" data-a="admTab" data-v="structure">Schools and courses</button><button class="chip' + (adm.tab === 'questions' ? ' on' : '') + '" data-a="admTab" data-v="questions">Question bank</button><button class="chip' + (adm.tab === 'ai' ? ' on' : '') + '" data-a="admTab" data-v="ai">AI check</button><button class="chip' + (adm.tab === 'library' ? ' on' : '') + '" data-a="admTab" data-v="library">Library</button></div>';
   var h = '<div style="padding:4px"><div class="sub" style="font-size:13px">Administrator</div><h1>Admin</h1></div>' + tabs + banner();
   if (adm.tab === 'ai') return h + aiHtml();
+  if (adm.tab === 'library') return h + libHtml();
   if (adm.tab === 'questions') {
     var mc = adm.qkind === 'mcq';
     var codeList = Object.keys(adm.codes).sort().map(function (k) { return {id: k, label: adm.codes[k]}; });
@@ -758,7 +956,7 @@ V.admin = function () {
     + '<div class="card full"><h2>What is set up</h2><div class="sub" style="margin-top:4px">Tap a name to open or close it. Edit renames, Delete removes.</div>' + (tree || '<div class="sub" style="margin-top:6px">Nothing yet. Start with step 1.</div>') + '</div>';
 };
 var TITLES = {auth: 'Log in', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', plan: 'Plan', me: 'Me', admin: 'Admin', onboard: 'Set up your courses'};
-var TITLES = {auth: 'Log in', setup: 'Setup', onboard: 'Choose your school', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', plan: 'Plan', me: 'Me', admin: 'Admin'};
+var TITLES = {auth: 'Log in', reset: 'New password', setup: 'Setup', onboard: 'Choose your school', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', plan: 'Plan', me: 'Me', admin: 'Admin'};
 function render() {
   document.title = (TITLES[view] || 'Study') + ' | Spoudaz\u014d';
   document.title = (TITLES[view] ? TITLES[view] + ' \u00b7 ' : '') + 'Spoudaz\u014d';
@@ -773,7 +971,11 @@ document.addEventListener('click', async function (e) {
   var b = e.target.closest('[data-a]'); if (!b || b.disabled) return;
   var a = b.dataset.a, v = b.dataset.v;
   if (b.closest('summary')) e.preventDefault();
-  if (a === 'mode') { mode = mode === 'login' ? 'signup' : 'login'; msg = ''; render(); }
+  if (a === 'mode') { keepEmail = ($('f_email') || {}).value || keepEmail; mode = mode === 'login' ? 'signup' : 'login'; msg = ''; render(); }
+  else if (a === 'forgot') { keepEmail = ($('f_email') || {}).value || keepEmail; mode = 'forgot'; msg = ''; render(); }
+  else if (a === 'savePw') await savePw();
+  else if (a === 'libUpload') await libUpload();
+  else if (a === 'libDel') await libDel(v);
   else if (a === 'auth') await doAuth();
   else if (a === 'note') { noteI = (noteI + 1) % NOTES.length; render(); }
   else if (a === 'lvl') { onb.level = v; render(); }
@@ -805,7 +1007,7 @@ document.addEventListener('click', async function (e) {
   else if (a === 'quit') { if (window.confirm('Stop this practice? Answers you have already given are saved.')) { pr.pool = null; view = 'practice'; render(); await loadPool(); render(); await loadHome(); } }
   else if (a === 'review') { var m = pr.res.filter(function (r) { return !r.ok; }).map(function (r) { return r.it; }); if (m.length) startRun(m, true); }
   else if (a === 'done') { await loadHome(); view = 'home'; msg = ''; render(); window.scrollTo(0, 0); }
-  else if (a === 'admTab') { adm.tab = v; msg = ''; render(); }
+  else if (a === 'admTab') { adm.tab = v; msg = ''; render(); if (v === 'library' && !lib.busy) { await loadLib(); render(); } }
   else if (a === 'aiRun') await aiRun(v);
   else if (a === 'qkind') { adm.qkind = v; render(); }
   else if (a === 'importCSV') await importCSV();

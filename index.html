@@ -106,7 +106,7 @@ var LADDER = [1, 3, 7, 14, 30, 60];
 var sb, U = null, P = null, isAdmin = false, view = 'auth', mode = 'login', msg = '', msgOk = false, busy = false;
 var D = {courses: [], due: {cards: 0, qs: 0}, prog: {}, streak: 0}, cur = null, mats = [];
 var keepEmail = '', recovering = /[#&?]type=recovery/.test(location.hash || ''), linkBad = /error_code=|error=access_denied/.test(location.hash || '');
-var lib = {books: [], chs: {}, busy: false, log: '', pct: 0};
+var lib = {books: [], chs: {}, links: [], regionList: [], busy: false, log: '', pct: 0};
 var onb = {step: 1, unis: [], facs: [], progs: [], crs: [], uni: '', fac: '', prog: '', level: '300', sel: {}};
 var adm = {tab: 'structure', unis: [], facs: [], progs: [], crs: [], qkind: 'mcq', csv: null, open: {}, csel: {}, cfac: '', cname: '', clevel: '', pk: {}, pkEdit: {}, lists: {}, codes: {}, ai: null, aiBusy: ''};
 var pr = {mode: 'mixed', course: 'all', focus: 'weak', n: 20, pool: null, items: [], i: 0, res: [], sel: null, typed: '', shown: false, t0: 0, noSave: false, err: ''};
@@ -531,7 +531,10 @@ async function importCSV() {
 async function loadLib() {
   var a = await sb.from('textbooks').select('id,title,author,edition,volume,course_id,created_at').order('created_at', {ascending: false});
   var b = await sb.from('textbook_chapters').select('id,textbook_id,chapter_no,title,region,page_start,page_end,text_status,size_bytes').order('chapter_no');
-  if (a.error || b.error) say('The library tables are not ready: ' + (a.error || b.error).message);
+  var c = await sb.from('region_courses').select('region,course_id');
+  if (a.error || b.error || c.error) say('The library tables are not ready: ' + (a.error || b.error || c.error).message);
+  if (!adm.crs.length) { try { await loadAdmin(); } catch (e0) {} }
+  lib.links = c.data || [];
   lib.books = a.data || []; lib.chs = {};
   (b.data || []).forEach(function (c) { (lib.chs[c.textbook_id] = lib.chs[c.textbook_id] || []).push(c); });
 }
@@ -605,7 +608,7 @@ async function libUpload() {
   if (lib.busy) return;
   var title = ($('lib_title').value || '').trim(), zf = $('lib_zip').files && $('lib_zip').files[0];
   if (!title || !zf) { say('Enter the textbook title and choose the chapter zip file.'); render(); return; }
-  var meta = {title: title, author: ($('lib_author').value || '').trim() || null, edition: ($('lib_edition').value || '').trim() || null, volume: ($('lib_volume').value || '').trim() || null, course_id: pkv('lib_course') || null};
+  var meta = {title: title, author: ($('lib_author').value || '').trim() || null, edition: ($('lib_edition').value || '').trim() || null, volume: ($('lib_volume').value || '').trim() || null};
   lib.busy = true; lib.log = 'Opening the zip file...'; lib.pct = 2; msg = ''; render();
   var ok = 0, bad = 0, noText = 0;
   try {
@@ -660,14 +663,105 @@ async function libDel(id) {
   var r3 = await sb.from('textbooks').delete().eq('id', id); if (r3.error) { fail(r3.error); return; }
   await loadLib(); say('Textbook deleted.', true); render();
 }
+function libRegions() {
+  var s = {};
+  Object.keys(lib.chs).forEach(function (k) { lib.chs[k].forEach(function (c) { if (c.region) s[c.region] = (s[c.region] || 0) + 1; }); });
+  return Object.keys(s).sort().map(function (r) { return {name: r, n: s[r]}; });
+}
+function libCodeList() {
+  var seen = {}, out = [];
+  (adm.crs || []).forEach(function (c) { var k = courseCode(c); if (!k || seen[k]) return; seen[k] = 1; out.push({id: k, label: k + ': ' + c.name}); });
+  out.sort(function (a, b) { return a.id.localeCompare(b.id); });
+  return out;
+}
+function libIdsFor(code) { return (adm.crs || []).filter(function (c) { return courseCode(c) === code; }).map(function (c) { return c.id; }); }
+function libLinkedCodes(region) {
+  var byId = {}, seen = {}, out = [];
+  (adm.crs || []).forEach(function (c) { byId[c.id] = c; });
+  (lib.links || []).forEach(function (l) { if (l.region !== region || !byId[l.course_id]) return; var k = courseCode(byId[l.course_id]); if (k && !seen[k]) { seen[k] = 1; out.push(k); } });
+  return out.sort();
+}
+async function libLinkAdd(i) {
+  var r = lib.regionList[i], key = 'rl_' + i, code = adm.pk[key];
+  if (!r) return;
+  if (!code) { say('Choose a course to link to ' + r.name + '.'); render(); return; }
+  var ids = libIdsFor(code);
+  if (!ids.length) { say('That course was not found. Reload the page and try again.'); render(); return; }
+  var res = await sb.from('region_courses').upsert(ids.map(function (id) { return {region: r.name, course_id: id}; }), {onConflict: 'region,course_id'});
+  if (res.error) { fail(res.error); return; }
+  adm.pk[key] = ''; adm.pkEdit[key] = false; adm.open['rl_' + r.name] = true;
+  await loadLib(); say(code + ' linked to ' + r.name + '.', true); render();
+}
+function libLevels() {
+  var seen = {}, out = [];
+  (adm.crs || []).forEach(function (c) { var l = lvOf(c); if (l && !seen[l]) { seen[l] = 1; out.push(String(l)); } });
+  return out.sort(function (a, b) { return a - b; });
+}
+async function libUpsertLinks(r, ids) {
+  for (var j = 0; j < ids.length; j += 200) {
+    var res = await sb.from('region_courses').upsert(ids.slice(j, j + 200).map(function (id) { return {region: r.name, course_id: id}; }), {onConflict: 'region,course_id'});
+    if (res.error) return res.error;
+  }
+  return null;
+}
+async function libLinkCodes(i) {
+  var r = lib.regionList[i], el = $('rl_codes_' + i); if (!r || !el) return;
+  var raw = el.value.split(/[,;\n]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+  if (!raw.length) { say('Type one or more course codes, for example ANA 231, PHS 101.'); render(); return; }
+  var map = {}; libCodeList().forEach(function (o) { map[o.id.replace(/\s+/g, '').toUpperCase()] = o.id; });
+  var ids = [], okc = [], bad = [];
+  raw.forEach(function (x) { var k = map[x.replace(/\s+/g, '').toUpperCase()]; if (k) { okc.push(k); ids = ids.concat(libIdsFor(k)); } else bad.push(x); });
+  if (!ids.length) { say('No course matched: ' + bad.join(', ') + '. Check the codes and try again.'); render(); return; }
+  var er = await libUpsertLinks(r, ids); if (er) { fail(er); return; }
+  adm.open['rl_' + r.name] = true;
+  await loadLib(); say(okc.join(', ') + ' linked to ' + r.name + '.' + (bad.length ? ' Not found: ' + bad.join(', ') + '.' : ''), !bad.length); render();
+}
+async function libLinkLevel(i, lv) {
+  var r = lib.regionList[i]; if (!r) return;
+  var ids = (adm.crs || []).filter(function (c) { return String(lvOf(c)) === String(lv); }).map(function (c) { return c.id; });
+  if (!ids.length) { say('No ' + lv + '-level courses were found.'); render(); return; }
+  if (!window.confirm('Link ' + plural(ids.length, 'course') + ' at ' + lv + ' level, in every faculty and department, to ' + r.name + '?')) return;
+  var er = await libUpsertLinks(r, ids); if (er) { fail(er); return; }
+  adm.open['rl_' + r.name] = true;
+  await loadLib(); say('All ' + lv + '-level courses linked to ' + r.name + '.', true); render();
+}
+async function libLinkDel(i, code) {
+  var r = lib.regionList[i]; if (!r) return;
+  var ids = libIdsFor(code); if (!ids.length) return;
+  var res = await sb.from('region_courses').delete().eq('region', r.name).in('course_id', ids);
+  if (res.error) { fail(res.error); return; }
+  adm.open['rl_' + r.name] = true;
+  await loadLib(); say(code + ' unlinked from ' + r.name + '.', true); render();
+}
+function libRegionHtml() {
+  lib.regionList = libRegions();
+  var h = '<div class="lbl" style="padding:8px 4px 0">Link regions to courses</div>';
+  if (!lib.regionList.length) return h + '<div class="sub" style="padding:4px">Regions appear here after you upload a book whose manifest has a region column.</div>';
+  var names = {}; (adm.crs || []).forEach(function (c) { var k = courseCode(c); if (k && !names[k]) names[k] = c.name; });
+  var codes = libCodeList(), levels = libLevels();
+  return h + '<div class="sub" style="padding:0 4px 4px">A course gets every chapter in the regions you link to it. This applies to all departments that offer the course.</div>'
+    + lib.regionList.map(function (r, i) {
+      var linked = libLinkedCodes(r.name), key = 'rl_' + i;
+      var rows = linked.map(function (k) {
+        return '<div class="row" style="min-height:48px"><span style="flex:1;font-size:14px;font-weight:700">' + esc(k) + '<span class="sub" style="display:block;font-weight:500">' + esc(names[k] || '') + '</span></span><button class="link danger" data-a="rlDel" data-v="' + i + '" data-c="' + esc(k) + '">Remove</button></div>';
+      }).join('');
+      return '<details class="card full" data-k="rl_' + esc(r.name) + '"' + (adm.open['rl_' + r.name] ? ' open' : '') + '><summary style="display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer"><span style="flex:1;font-weight:700">' + esc(r.name) + '<span class="sub" style="display:block;font-weight:500">' + plural(r.n, 'chapter') + ' · ' + (linked.length ? esc(linked.slice(0, 4).join(', ')) + (linked.length > 4 ? ' and ' + (linked.length - 4) + ' more' : '') : 'No courses linked yet') + '</span></span></summary>'
+        + (rows || '<div class="sub" style="padding:8px 0">No courses linked yet.</div>')
+        + '<div style="display:flex;flex-direction:column;gap:10px;margin-top:10px"><div class="lbl">Add a course</div>' + pickerHtml(key, codes, 'Type a course code or title', adm.pk[key])
+        + '<button class="btn" data-a="rlAdd" data-v="' + i + '">Link course</button>'
+        + '<label class="fld">Or type codes<input class="in" id="rl_codes_' + i + '" placeholder="ANA 231, PHS 101" autocomplete="off"></label>'
+        + '<button class="btn" data-a="rlCodes" data-v="' + i + '">Link typed codes</button>'
+        + (levels.length ? '<div class="lbl">Whole level, every faculty</div><div class="chips">' + levels.map(function (lv) { return '<button class="chip" data-a="rlLevel" data-v="' + i + '" data-l="' + esc(lv) + '">All ' + esc(lv) + ' level</button>'; }).join('') + '</div>' : '')
+        + '</div></details>';
+    }).join('');
+}
 function libHtml() {
   var run = lib.busy, STAT = {done: 'Searchable', no_text: 'No readable text', pending: 'Pending', error: 'Error'};
-  var h = '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>Upload a textbook</h2><div class="sub">Choose the zip of chapter PDFs (with its manifest CSV if you have one). Each chapter is stored privately and its text is made searchable. Students never see these files. Uploading the same title again resumes or repairs it.</div>'
+  var h = '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>Upload a textbook</h2><div class="sub">Choose the zip of chapter PDFs (with its manifest CSV if you have one). Each chapter is stored privately and its text is made searchable. Students never see these files. Uploading the same title again resumes or repairs it. A book is uploaded once; below, you link each region to the courses that use it.</div>'
     + '<label class="fld">Title<input class="in" id="lib_title" placeholder="Human Anatomy, Vol 1"></label>'
     + '<label class="fld">Author<input class="in" id="lib_author" placeholder="B D Chaurasia"></label>'
     + '<label class="fld">Edition<input class="in" id="lib_edition"></label>'
     + '<label class="fld">Volume<input class="in" id="lib_volume" placeholder="Upper limb and thorax"></label>'
-    + '<div class="lbl">Course (optional)</div>' + pickerHtml('lib_course', adm.crs || [], 'Type a course code or title', adm.pk.lib_course)
     + '<label class="fld">Chapter zip file<input class="in" type="file" id="lib_zip" accept=".zip,application/zip,application/x-zip-compressed" style="padding:12px 14px;height:auto"></label>'
     + '<button class="btn" data-a="libUpload"' + (run ? ' disabled' : '') + '>' + (run ? 'Working, keep this page open...' : 'Upload and process') + '</button>'
     + '<div id="lib_wrap"' + (run || lib.log ? '' : ' hidden') + '><div class="bar"><b id="lib_bar" style="width:' + lib.pct + '%"></b></div><div class="sub" id="lib_log" style="margin-top:8px">' + esc(lib.log) + '</div></div></div>';
@@ -679,7 +773,7 @@ function libHtml() {
     }).join('');
     return '<details class="card full" data-k="lib_' + esc(b.id) + '"' + (adm.open['lib_' + b.id] ? ' open' : '') + '><summary style="display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer"><span style="flex:1;font-weight:700">' + esc(b.title) + '<span class="sub" style="display:block;font-weight:500">' + (b.author ? esc(b.author) + ' · ' : '') + (b.volume ? esc(b.volume) + ' · ' : '') + plural(cs.length, 'chapter') + ', ' + ready + ' searchable</span></span><button class="link danger" data-a="libDel" data-v="' + esc(b.id) + '">Delete</button></summary>' + (rows || '<div class="sub" style="padding:8px 0">No chapters yet.</div>') + '</details>';
   }).join('');
-  return h + banner() + '<div class="lbl" style="padding:8px 4px 0">Your textbooks</div>' + (list || '<div class="sub" style="padding:4px">No textbooks yet.</div>');
+  return h + banner() + libRegionHtml() + '<div class="lbl" style="padding:8px 4px 0">Your textbooks</div>' + (list || '<div class="sub" style="padding:4px">No textbooks yet.</div>');
 }
 function nav() {
   var items = [['home', 'Home', '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>'], ['courses', 'Courses', '<path d="M4 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4z"/><path d="M20 5h-3a3 3 0 0 0-3 3"/><path d="M20 5v13h-3"/>'], ['practice', 'Practice', '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2"/>'], ['me', 'Me', '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>']];
@@ -1008,6 +1102,10 @@ document.addEventListener('click', async function (e) {
   else if (a === 'review') { var m = pr.res.filter(function (r) { return !r.ok; }).map(function (r) { return r.it; }); if (m.length) startRun(m, true); }
   else if (a === 'done') { await loadHome(); view = 'home'; msg = ''; render(); window.scrollTo(0, 0); }
   else if (a === 'admTab') { adm.tab = v; msg = ''; render(); if (v === 'library' && !lib.busy) { await loadLib(); render(); } }
+  else if (a === 'rlAdd') await libLinkAdd(parseInt(v, 10));
+  else if (a === 'rlCodes') await libLinkCodes(parseInt(v, 10));
+  else if (a === 'rlLevel') await libLinkLevel(parseInt(v, 10), b.dataset.l);
+  else if (a === 'rlDel') await libLinkDel(parseInt(v, 10), b.dataset.c);
   else if (a === 'aiRun') await aiRun(v);
   else if (a === 'qkind') { adm.qkind = v; render(); }
   else if (a === 'importCSV') await importCSV();

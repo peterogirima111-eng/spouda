@@ -324,19 +324,19 @@ async function runBuild(fileId) {
     }
     if (!lessons.length) throw new Error('No topics were created. Check that the newest lesson-builder is deployed.');
     var todo = lessons.filter(function (l) { return l.status !== 'ready'; }), idx = 0, bad = 0, total = todo.length, doneN = 0;
-    var worker = async function () {
+    var worker = async function (lane) {
       while (idx < todo.length && bad < 3) {
         var l = todo[idx++];
         buildLine = 'Teaching ' + total + ' topics (' + doneN + ' done): ' + l.title; await refresh();
         try {
-          await callBuilder({step: 'topic', file_id: fileId, lesson_id: l.id}); bad = 0; doneN++;
+          await callBuilder({step: 'topic', file_id: fileId, lesson_id: l.id, lane: lane}); bad = 0; doneN++;
           await refresh();
           var rem = 1, n = 0;
-          while (rem > 0 && n < 8) { var q = await callBuilder({step: 'questions', lesson_id: l.id}); rem = q.remaining; n++; }
+          while (rem > 0 && n < 8) { var q = await callBuilder({step: 'questions', lesson_id: l.id, lane: lane}); rem = q.remaining; n++; }
         } catch (e) { fails++; bad++; lastErr = (e && e.message) || 'Unknown error'; await refresh(); }
       }
     };
-    await Promise.all([worker(), worker()]); // two topics at the same time
+    await Promise.all([worker('A'), worker('B'), worker('C'), worker('A'), worker('B'), worker('C')]); // six topics at once: two per lane
   } catch (e) { fails++; lastErr = (e && e.message) || 'Unknown error'; }
   building = 0; buildLine = '';
   say(fails ? 'Some topics did not finish: ' + lastErr + ' Tap Build lessons again to continue where it stopped.' : 'All topics are ready.', !fails);

@@ -963,30 +963,139 @@ function aiHint(s) {
   if (s === 'not set up') return 'Missing setting (for Cloudflare, the account ID).';
   return '';
 }
+/* ---------- AI check: one group per pool, a test button per group, and the voice (mic) test ---------- */
+var AI_POOLS = [['study', 'Study'], ['vision', 'Vision'], ['review', 'Review'], ['helper', 'Helper'], ['voice', 'Voice']];
+async function aiCall(body) {
+  var r = await sb.functions.invoke('ai-router', {body: body});
+  if (r.error) {
+    var m = r.error.message || 'The router did not answer.';
+    try { var j = await r.error.context.json(); if (j && j.error) m = j.error; } catch (_) {}
+    throw new Error(m);
+  }
+  return (r.data && r.data.providers) || [];
+}
+// Tests only the providers of one pool. Other groups keep what they showed before.
+async function aiTestPool(pool) {
+  if (adm.aiBusy) return;
+  adm.aiBusy = 'pool:' + pool; msg = ''; render();
+  try {
+    var base = (adm.ai && adm.ai.rows && adm.ai.rows.length) ? adm.ai.rows : await aiCall({action: 'status'});
+    var names = base.filter(function (p) { return p.pool === pool && p.key_saved; }).map(function (p) { return p.name; });
+    var got = await Promise.all(names.map(function (n) {
+      return aiCall({action: 'test', only: n}).then(function (r) { return r[0]; }).catch(function (e) { return {name: n, pool: pool, key_saved: true, ok: false, status: String((e && e.message) || 'error'), results: []}; });
+    }));
+    var rows = base.map(function (p) {
+      var g = got.filter(function (x) { return x && x.name === p.name; })[0];
+      if (!g) return p;
+      g.tested = true; return g;
+    });
+    adm.ai = {kind: adm.ai ? adm.ai.kind : 'status', rows: rows};
+  } catch (e) { say((e && e.message) || 'Could not reach ai-router.'); }
+  adm.aiBusy = ''; render();
+}
+function aiRow(p, allTest) {
+  var test = allTest || !!p.tested, state, col = '';
+  if (!p.key_saved) { state = 'No key saved'; col = ' style="opacity:.55"'; }
+  else if (!test) state = p.resting_seconds ? 'Key saved, resting ' + p.resting_seconds + 's' : 'Key saved';
+  else if (p.ok) state = 'Working';
+  else state = 'Failed (' + p.status + ')';
+  var colr = test && p.key_saved ? (p.ok ? 'var(--okc)' : 'var(--err)') : 'inherit';
+  var det = '';
+  if (test && p.results) det = p.results.map(function (x) { return esc(x.model) + ': ' + (x.ok ? 'OK' : 'failed ' + esc(x.status)); }).join('<br>');
+  else if (!test && p.key_saved) det = esc((p.models || []).join(', '));
+  var hint = test && p.key_saved && !p.ok ? aiHint(p.status) : '';
+  return '<div' + col + ' style="padding:10px 0;border-top:1px solid var(--line)"><div style="display:flex;gap:8px"><span style="flex:1;font-weight:700">' + esc(p.name) + '</span><span style="font-weight:700;color:' + colr + '">' + state + '</span></div>'
+    + (det ? '<div class="sub" style="margin-top:4px;word-break:break-word">' + det + '</div>' : '') + (hint ? '<div class="sub" style="margin-top:4px">' + hint + '</div>' : '') + '</div>';
+}
+
+/* Voice (mic) test: sends your recording to ai-speech, and asks it to read a sentence aloud. */
+var micRecorder = null, micChunks = [], micLast = null, micLastName = 'audio.webm';
+function micState() {
+  adm.mic = adm.mic || {rec: false, busy: '', hear: '', hearOk: true, speak: '', speakOk: true, text: 'The heart has four chambers: two atria and two ventricles.'};
+  return adm.mic;
+}
+async function micToken() { var s = await sb.auth.getSession(); return (s.data && s.data.session && s.data.session.access_token) || ''; }
+function micSecs(t0) { return ((Date.now() - t0) / 1000).toFixed(1) + 's'; }
+async function micSend(blob, name) {
+  var m = micState(); m.busy = 'hear'; m.hear = 'Sending ' + Math.round(blob.size / 1024) + ' KB...'; m.hearOk = true; render();
+  var t0 = Date.now();
+  try {
+    var form = new FormData(); form.append('file', blob, name);
+    var r = await fetch(SUPABASE_URL + '/functions/v1/ai-speech', {method: 'POST', headers: {Authorization: 'Bearer ' + await micToken(), apikey: SUPABASE_KEY}, body: form});
+    var j = await r.json().catch(function () { return {}; });
+    if (r.ok && j.text) { m.hear = 'Heard: ' + j.text + '\nProvider: ' + j.provider + '\nTime: ' + micSecs(t0); m.hearOk = true; }
+    else { m.hear = 'Failed (status ' + r.status + '): ' + (j.error || 'no message') + (j.fallback ? '\nThe app would use the phone\'s own listening here.' : '') + '\nTime: ' + micSecs(t0); m.hearOk = false; }
+  } catch (e) { m.hear = 'Could not reach ai-speech: ' + ((e && e.message) || 'error'); m.hearOk = false; }
+  m.busy = ''; render();
+}
+async function micToggle() {
+  var m = micState();
+  if (micRecorder && micRecorder.state === 'recording') { micRecorder.stop(); return; }
+  try {
+    var stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    var mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].filter(function (t) { return window.MediaRecorder && MediaRecorder.isTypeSupported(t); })[0] || '';
+    micRecorder = new MediaRecorder(stream, mime ? {mimeType: mime} : undefined);
+    micChunks = [];
+    micRecorder.ondataavailable = function (e) { if (e.data && e.data.size) micChunks.push(e.data); };
+    micRecorder.onstop = function () {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      var type = micRecorder.mimeType || 'audio/webm';
+      micLast = new Blob(micChunks, {type: type}); micLastName = type.indexOf('mp4') > -1 ? 'audio.mp4' : 'audio.webm';
+      m.rec = false; micSend(micLast, micLastName);
+    };
+    micRecorder.start(); m.rec = true; m.hear = 'Recording... say a sentence, then tap Stop.'; m.hearOk = true; render();
+  } catch (e) { m.hear = 'Microphone blocked or missing: ' + ((e && e.message) || 'error') + '\nAllow the microphone for this website and try again.'; m.hearOk = false; render(); }
+}
+async function micSpeak() {
+  var m = micState(); var text = (m.text || '').trim();
+  if (!text) { m.speak = 'Type a sentence first.'; m.speakOk = false; render(); return; }
+  m.busy = 'speak'; m.speak = 'Asking for the voice...'; m.speakOk = true; render();
+  var t0 = Date.now();
+  try {
+    var r = await fetch(SUPABASE_URL + '/functions/v1/ai-speech', {method: 'POST', headers: {Authorization: 'Bearer ' + await micToken(), apikey: SUPABASE_KEY, 'Content-Type': 'application/json'}, body: JSON.stringify({text: text})});
+    var ct = r.headers.get('content-type') || '';
+    if (ct.indexOf('application/json') > -1 || !r.ok) {
+      var j = await r.json().catch(function () { return {}; });
+      m.speak = 'No audio came back (status ' + r.status + '): ' + (j.error || 'no message') + '\nTime: ' + micSecs(t0) + (j.fallback ? '\nPlaying the phone\'s own voice instead.' : ''); m.speakOk = false;
+      if (j.fallback && window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    } else {
+      var buf = await r.arrayBuffer(), took = (Date.now() - t0) / 1000;
+      m.speak = 'Voice ready in ' + took.toFixed(1) + 's (' + Math.round(buf.byteLength / 1024) + ' KB).' + (took < 1.2 ? '\nVery fast, so it probably came from the saved copy.' : '\nTap Speak again with the same text. It should be faster.'); m.speakOk = true;
+      var au = new Audio(URL.createObjectURL(new Blob([buf], {type: 'audio/wav'}))); au.play().catch(function () {});
+    }
+  } catch (e) { m.speak = 'Could not reach ai-speech: ' + ((e && e.message) || 'error'); m.speakOk = false; }
+  m.busy = ''; render();
+}
+function micHtml() {
+  var m = micState();
+  var out = function (t, ok) { return t ? '<div class="sub" style="white-space:pre-line;word-break:break-word;color:' + (ok ? 'var(--okc)' : 'var(--err)') + '">' + esc(t) + '</div>' : ''; };
+  return '<div style="padding:12px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px">'
+    + '<div style="font-weight:700">Voice test (ai-speech)</div>'
+    + '<div class="sub">Hearing: tap Record, say a sentence, then tap Stop.</div>'
+    + '<div style="display:flex;gap:10px"><button class="' + (m.rec ? 'btn' : 'ghost') + '" style="flex:1" data-a="micRec"' + (m.busy ? ' disabled' : '') + '>' + (m.rec ? 'Stop' : 'Record') + '</button>'
+    + '<button class="ghost" style="flex:1" data-a="micAgain"' + (micLast && !m.rec && !m.busy ? '' : ' disabled') + '>Send again</button></div>'
+    + out(m.hear, m.hearOk)
+    + '<div class="sub">Speaking: type a sentence and tap Speak. Say the same sentence twice. The second time should be faster.</div>'
+    + '<textarea class="in" id="mic_text" rows="2">' + esc(m.text) + '</textarea>'
+    + '<button class="ghost" data-a="micSpeak"' + (m.busy || m.rec ? ' disabled' : '') + '>' + (m.busy === 'speak' ? 'Speaking...' : 'Speak') + '</button>'
+    + out(m.speak, m.speakOk) + '</div>';
+}
+
 function aiHtml() {
   var b = adm.aiBusy;
   var btns = '<div style="display:flex;gap:10px"><button class="ghost" style="flex:1" data-a="aiRun" data-v="status"' + (b ? ' disabled' : '') + '>' + (b === 'status' ? 'Checking...' : 'Check saved keys') + '</button><button class="btn" style="flex:1.2" data-a="aiRun" data-v="test"' + (b ? ' disabled' : '') + '>' + (b === 'test' ? 'Testing...' : 'Test every key') + '</button></div>';
-  var info = '<div class="sub">Check saved keys shows which secrets exist. Test every key sends one tiny question to each provider and model, so wrong keys and wrong model names show up here. It can take up to a minute. Keys are never shown.</div>';
-  var out = '';
-  if (adm.ai) {
-    var test = adm.ai.kind === 'test';
-    var rows = adm.ai.rows.slice().sort(function (x, y) { return (y.key_saved ? 1 : 0) - (x.key_saved ? 1 : 0); });
-    out = rows.map(function (p) {
-      var state, col = '';
-      if (!p.key_saved) { state = 'No key saved'; col = ' style="opacity:.55"'; }
-      else if (!test) state = p.resting_seconds ? 'Key saved, resting ' + p.resting_seconds + 's' : 'Key saved';
-      else if (p.ok) state = 'Working';
-      else state = 'Failed (' + p.status + ')';
-      var colr = test && p.key_saved ? (p.ok ? 'var(--okc)' : 'var(--err)') : 'inherit';
-      var det = '';
-      if (test && p.results) det = p.results.map(function (x) { return esc(x.model) + ': ' + (x.ok ? 'OK' : 'failed ' + esc(x.status)); }).join('<br>');
-      else if (!test && p.key_saved) det = esc((p.models || []).join(', '));
-      var hint = test && p.key_saved && !p.ok ? aiHint(p.status) : '';
-      return '<div' + col + ' style="padding:10px 0;border-top:1px solid var(--line)"><div style="display:flex;gap:8px"><span style="flex:1;font-weight:700">' + esc(p.name) + ' <span class="sub" style="font-weight:500">' + esc(p.pool) + '</span></span><span style="font-weight:700;color:' + colr + '">' + state + '</span></div>'
-        + (det ? '<div class="sub" style="margin-top:4px;word-break:break-word">' + det + '</div>' : '') + (hint ? '<div class="sub" style="margin-top:4px">' + hint + '</div>' : '') + '</div>';
-    }).join('');
-  }
-  return '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>AI check</h2>' + info + btns + out + '</div>';
+  var info = '<div class="sub">Check saved keys shows which secrets exist. Test every key sends one tiny question to each provider and model, so wrong keys and wrong model names show up here. It can take up to a minute. Keys are never shown. Each group below has its own test button.</div>';
+  var allTest = !!adm.ai && adm.ai.kind === 'test';
+  var groups = AI_POOLS.map(function (pl) {
+    var rows = ((adm.ai && adm.ai.rows) || []).filter(function (p) { return p.pool === pl[0]; })
+      .sort(function (x, y) { return (y.key_saved ? 1 : 0) - (x.key_saved ? 1 : 0); });
+    var busyHere = b === 'pool:' + pl[0];
+    return '<div style="margin-top:6px"><div style="display:flex;align-items:center;gap:10px;padding-top:10px;border-top:2px solid var(--line)"><span style="flex:1;font-weight:800;font-size:16px">' + pl[1] + '</span>'
+      + '<button class="ghost" style="min-height:40px;padding:0 14px" data-a="aiPool" data-v="' + pl[0] + '"' + (b ? ' disabled' : '') + '>' + (busyHere ? 'Testing...' : 'Test ' + pl[1].toLowerCase()) + '</button></div>'
+      + (rows.length ? rows.map(function (p) { return aiRow(p, allTest); }).join('') : '<div class="sub" style="padding:8px 0">Tap a check button to see this group.</div>')
+      + (pl[0] === 'voice' ? micHtml() : '') + '</div>';
+  }).join('');
+  return '<div class="card full" style="display:flex;flex-direction:column;gap:12px"><h2>AI check</h2>' + info + btns + groups + '</div>';
 }
 V.admin = function () {
   var tabs = '<div class="chips"><button class="chip' + (adm.tab === 'structure' ? ' on' : '') + '" data-a="admTab" data-v="structure">Schools and courses</button><button class="chip' + (adm.tab === 'questions' ? ' on' : '') + '" data-a="admTab" data-v="questions">Question bank</button><button class="chip' + (adm.tab === 'ai' ? ' on' : '') + '" data-a="admTab" data-v="ai">AI check</button><button class="chip' + (adm.tab === 'library' ? ' on' : '') + '" data-a="admTab" data-v="library">Library</button></div>';
@@ -1107,6 +1216,10 @@ document.addEventListener('click', async function (e) {
   else if (a === 'rlLevel') await libLinkLevel(parseInt(v, 10), b.dataset.l);
   else if (a === 'rlDel') await libLinkDel(parseInt(v, 10), b.dataset.c);
   else if (a === 'aiRun') await aiRun(v);
+  else if (a === 'aiPool') await aiTestPool(v);
+  else if (a === 'micRec') await micToggle();
+  else if (a === 'micAgain') { if (micLast) await micSend(micLast, micLastName); }
+  else if (a === 'micSpeak') await micSpeak();
   else if (a === 'qkind') { adm.qkind = v; render(); }
   else if (a === 'importCSV') await importCSV();
   else if (a === 'addUni') { var n = $('a_uni').value.trim(); if (!n) { say('Enter the university name.'); render(); return; } await admInsert('universities', {name: n, country: $('a_country').value.trim() || null}, 'University added.'); }
@@ -1134,6 +1247,7 @@ document.addEventListener('toggle', function (e) { var d = e.target; if (d && d.
 document.addEventListener('input', function (e) {
   var t = e.target; if (!t) return;
   if (t.id === 'ans_in') pr.typed = t.value;
+  else if (t.id === 'mic_text') micState().text = t.value;
   else if (t.dataset && t.dataset.f === 'pks') { var box = document.querySelector('[data-pkl="' + t.dataset.p + '"]'); if (box) box.innerHTML = pkItems(t.dataset.p, t.value); }
   else if (t.dataset && t.dataset.f === 'dsearch') { var w = t.value.toLowerCase().split(/\s+/).filter(Boolean); document.querySelectorAll('label.row[data-t]').forEach(function (r) { r.style.display = w.every(function (x) { return r.dataset.t.indexOf(x) > -1; }) ? '' : 'none'; }); }
 });

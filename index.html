@@ -277,7 +277,7 @@ async function openCourse(id) {
   var a = await sb.from('lecturer_materials').select('id,title,kind,created_at').eq('user_id', U.id).eq('course_id', id).order('created_at', {ascending: false});
   mats = a.data || [];
   var cf = await sb.from('course_files').select('id,title,content_hash,created_at').eq('course_id', id).order('created_at', {ascending: false}); cfiles = cf.error ? [] : (cf.data || []);
-  await loadLessons(id); view = 'course'; msg = ''; render(); window.scrollTo(0, 0); pollN = 0; if (ls.list.some(function (x) { return x.status === 'preparing'; })) pollLessons();
+  await loadLessons(id); view = 'course'; msg = ''; render(); window.scrollTo(0, 0); pollN = 0; if (ls.list.some(busy2)) pollLessons();
 }
 /* ---------- study: lessons (slice 1) ---------- */
 var sp = {id: null, mode: 'both', ans: 'tap', len: 'quick'};
@@ -292,16 +292,26 @@ function speakChunk() {
   var c = ls.chunks[ls.i]; if (!c) return;
   var u = new SpeechSynthesisUtterance(c.title + '. ' + c.body); u.lang = 'en-GB'; u.rate = 0.95; window.speechSynthesis.speak(u);
 }
+var building = 0;
+function stalled(x) { return x.status === 'preparing' && x.created_at && Date.now() - new Date(x.created_at).getTime() > 20 * 60000; }
+function busy2(x) { return x.status === 'preparing' && !stalled(x); }
+function buildCard() {
+  var tot = ls.list.length, rd = ls.list.filter(function (x) { return x.status === 'ready'; }).length, prep = ls.list.some(busy2);
+  if (!building && !prep) return '';
+  var pct = tot ? Math.round(rd / tot * 100) : 6, line = !tot ? 'Reading the file and planning the topics' : rd + ' of ' + tot + ' topics ready';
+  return '<div class="card"><h2>Building lessons</h2><div class="sub" style="margin:6px 0 10px;font-size:14px">' + line + ' \u00b7 <span id="bt">0s</span></div><div class="bar"><b style="width:' + pct + '%"></b></div><div class="sub" style="margin-top:8px;font-size:12.5px">You can leave this page. Ready topics can be opened while the rest are still building.</div></div>';
+}
+setInterval(function () { var e = $('bt'); if (e && building) { var t = Math.floor((Date.now() - building) / 1000); e.textContent = Math.floor(t / 60) + 'm ' + (t % 60) + 's'; } }, 1000);
 var pollN = 0;
 async function pollLessons() {
   if (view !== 'course' || !cur || pollN > 120) return; pollN++;
   await new Promise(function (ok) { setTimeout(ok, 6000); });
   if (view !== 'course' || !cur) return;
   await loadLessons(cur.id); render();
-  if (ls.list.some(function (x) { return x.status === 'preparing'; })) pollLessons(); else pollN = 0;
+  if (ls.list.some(busy2) || (building && Date.now() - building < 180000)) pollLessons(); else { pollN = 0; building = 0; render(); }
 }
 async function loadLessons(courseId) {
-  var r = await sb.from('lessons').select('id,title,status').eq('course_id', courseId).order('created_at');
+  var r = await sb.from('lessons').select('id,title,status,created_at').eq('course_id', courseId).order('created_at');
   ls.list = r.error ? [] : (r.data || []); ls.prog = {};
   if (ls.list.length) { var pg = await sb.from('lesson_progress').select('lesson_id,chunk_ord').eq('user_id', U.id).in('lesson_id', ls.list.map(function (x) { return x.id; })); (pg.data || []).forEach(function (x) { ls.prog[x.lesson_id] = x.chunk_ord; }); }
 }
@@ -338,7 +348,7 @@ async function lsRate(v) { var q = lsQ(); if (!q) return; if (v === 'good') ls.r
 async function lsCont() { var c = ls.chunks[ls.i]; if (ls.qi + 1 < (ls.qs[c.id] || []).length) { ls.qi++; ls.picked = -1; ls.typed = ''; ls.shown = false; render(); window.scrollTo(0, 0); } else await lsAdvance(); }
 function lessonCard() {
   var rows = ls.list.map(function (x) {
-    var ready = x.status === 'ready', pc = ls.prog[x.id], st = x.status === 'failed' ? 'Failed' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
+    var ready = x.status === 'ready', pc = ls.prog[x.id], st = x.status === 'failed' ? 'Failed' : stalled(x) ? 'Stalled' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
     return '<button class="tap" data-a="lesson" data-v="' + esc(x.id) + '"' + (ready ? '' : ' disabled') + ' style="display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:60px"><span style="font-weight:700;font-size:15px;line-height:1.3">' + esc(x.title) + '</span><span style="flex:0 0 96px;text-align:center;font-size:12px;font-weight:700;padding:6px 0;border-radius:999px;background:var(--fill);color:' + (st === 'Preparing' ? 'var(--tx2)' : 'var(--aq)') + '">' + st + '</span></button>';
   }).join('');
   return '<div style="display:flex;flex-direction:column;gap:10px"><div class="lbl" style="padding:0 4px">Topics</div>' + (rows || '<div class="card sub" style="font-size:13.5px">No topics yet. They appear here as soon as the first one is built.</div>') + '</div>';
@@ -986,7 +996,7 @@ V.courses = function () {
 };
 V.course = function () {
   var list = mats.map(function (m) { return '<div class="row"><div style="flex:1"><div style="font-size:14.5px;font-weight:600">' + esc(m.title) + '</div><div class="sub">' + esc(new Date(m.created_at).toLocaleDateString()) + '</div></div><button class="link danger" data-a="delMat" data-v="' + esc(m.id) + '">Delete</button></div>'; }).join('');
-  return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tab" data-v="courses" aria-label="Back">&lsaquo;</button><div><div class="sub" style="font-size:13px">Course</div><h1>' + esc(cur.name) + '</h1></div></div>' + banner() + lessonCard()
+  return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tab" data-v="courses" aria-label="Back">&lsaquo;</button><div><div class="sub" style="font-size:13px">Course</div><h1>' + esc(cur.name) + '</h1></div></div>' + banner() + buildCard() + lessonCard()
     + '<div class="card"><h2>Course files</h2><div class="sub" style="margin:4px 0 10px">Check here first. If your file is listed, you do not need to upload it.</div>' + (cfiles.map(function (f) { return '<div class="row"><div style="flex:1"><div style="font-size:14.5px;font-weight:600">' + esc(f.title) + '</div><div class="sub">Shared \u00b7 ' + esc(new Date(f.created_at).toLocaleDateString()) + '</div></div>' + (isAdmin ? '<button class="link" data-a="buildLesson" data-v="' + esc(f.id) + '">Build lessons</button>' : '') + '</div>'; }).join('') || '<div class="sub" style="padding:6px 0">No shared files yet.</div>') + '</div>'
     + (list ? '<div class="card"><h2>Your notes</h2>' + list + '</div>' : '')
     + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>Add material</h2><label class="fld">Title<input class="in" id="m_title" placeholder="e.g. Week 3 lecture"></label><label class="fld">Upload a file (PDF, Word, PowerPoint or text)<input class="in" type="file" accept=".pdf,.docx,.pptx,.txt,.md" data-f="matfile" style="padding:12px 14px;height:auto"></label><div class="sub" id="m_status" style="font-size:13px">Or paste the notes below.</div><label class="fld">Notes text<textarea class="in" id="m_body" rows="6" placeholder="Paste the notes here"></textarea></label><button class="btn" data-a="addMat">Save and share</button></div>';
@@ -1313,7 +1323,7 @@ document.addEventListener('click', async function (e) {
   else if (a === 'theme') setTheme(v);
   else if (a === 'course') await openCourse(v);
   else if (a === 'lesson') { sp.id = v; view = 'start'; msg = ''; render(); window.scrollTo(0, 0); }
-  else if (a === 'buildLesson') { say('Starting the build. Topics will appear as they are ready.', true); render(); var bl = await sb.functions.invoke('lesson-builder', {body: {file_id: v}}); if (bl.error || (bl.data && bl.data.error)) { say((bl.data && bl.data.error) || 'Could not start the build. Check that lesson-builder is deployed.'); render(); } else pollLessons(); }
+  else if (a === 'buildLesson') { building = Date.now(); say('', true); render(); var bl = await sb.functions.invoke('lesson-builder', {body: {file_id: v}}); if (bl.error || (bl.data && bl.data.error)) { building = 0; say((bl.data && bl.data.error) || 'Could not start the build. Check that lesson-builder is deployed.'); render(); } else pollLessons(); }
   else if (a === 'sp') { var kv = v.split(':'); sp[kv[0]] = kv[1]; saveSp(); render(); }
   else if (a === 'spback') { view = 'course'; render(); }
   else if (a === 'spgo') { ls.voice = sp.mode !== 'read'; await openLesson(sp.id); if (view === 'lesson' && ls.voice) speakChunk(); }

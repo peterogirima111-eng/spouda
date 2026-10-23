@@ -128,10 +128,14 @@ function codeStr(name) { var m = String(name || '').match(/\b([A-Za-z]{2,4})\s*-
 function courseCode(c) { return (c && (c.code || codeStr(c.name))) || ''; }
 function lvOf(c) { if (c.level) return c.level; var k = codeOf(c.name); return k ? k.lv : null; }
 function semOf(c) { var k = codeOf(c.name); return k ? k.sem : 0; }
-function bySem(list, draw) {
+function bySem(list, draw, fold) {
   var g = [[1, 'First semester'], [2, 'Second semester'], [0, 'Other courses']].map(function (x) { return {label: x[1], list: list.filter(function (c) { return semOf(c) === x[0]; })}; }).filter(function (x) { return x.list.length; });
   if (g.length === 1 && g[0].label === 'Other courses') return list.map(draw).join('');
-  return g.map(function (x) { return '<div class="lbl" style="padding:12px 4px 2px">' + x.label + '</div>' + x.list.map(draw).join(''); }).join('');
+  return g.map(function (x, gi) {
+    if (!fold) return '<div class="lbl" style="padding:12px 4px 2px">' + x.label + '</div>' + x.list.map(draw).join('');
+    var k = 'sem:' + x.label, open = adm.open[k] === undefined ? gi === 0 : adm.open[k];
+    return '<details data-k="' + k + '"' + (open ? ' open' : '') + ' style="display:flex;flex-direction:column;gap:10px"><summary class="lbl" style="padding:12px 4px 6px;cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center"><span>' + x.label + ' \u00b7 ' + plural(x.list.length, 'course') + '</span><span aria-hidden="true">' + (open ? '\u25be' : '\u25b8') + '</span></summary>' + x.list.map(draw).join('') + '</details>';
+  }).join('');
 }
 function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
 
@@ -957,7 +961,7 @@ V.home = function () {
     + (D.courses.length ? '<details class="card full" data-k="hc"' + (adm.open.hc ? ' open' : '') + '><summary style="display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer"><h2 style="flex:1;margin:0">My courses <span class="sub" style="font-weight:500">(' + D.courses.length + ')</span></h2></summary><div style="margin-top:6px">' + rows + '</div></details>' : '');
 };
 V.courses = function () {
-  var rows = bySem(D.courses, function (c) { return '<button class="tap" data-a="course" data-v="' + esc(c.id) + '"><div style="display:flex;justify-content:space-between;gap:10px"><span style="font-weight:700;font-size:15px">' + esc(c.name) + '</span><span class="sub">' + progLine(c) + '</span></div>' + progBar(c) + '</button>'; });
+  var rows = bySem(D.courses, function (c) { return '<button class="tap" data-a="course" data-v="' + esc(c.id) + '"><div style="display:flex;justify-content:space-between;gap:10px"><span style="font-weight:700;font-size:15px">' + esc(c.name) + '</span><span class="sub">' + progLine(c) + '</span></div>' + progBar(c) + '</button>'; }, true);
   return '<div style="padding:4px"><div class="sub" style="font-size:13px">Your program</div><h1>Courses</h1></div>' + (rows || '<div class="card sub">No courses yet.</div>') + '<button class="link" data-a="editCourses" style="align-self:flex-start">Change my courses</button>';
 };
 V.course = function () {

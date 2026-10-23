@@ -311,24 +311,32 @@ async function callBuilder(body) {
 }
 async function runBuild(fileId) {
   if (building || !cur) return;
-  var cid = cur.id, fails = 0, bad = 0, lastErr = '';
+  var cid = cur.id, fails = 0, lastErr = '';
   var refresh = async function () { if (view === 'course' && cur && cur.id === cid) { await loadLessons(cid); render(); } };
   building = Date.now(); buildLine = 'Reading the file and planning the topics'; say('', true); render();
   try {
-    var p = await callBuilder({step: 'plan', file_id: fileId});
-    await refresh();
-    var todo = (p.lessons || []).filter(function (l) { return l.status !== 'ready'; });
-    for (var i = 0; i < todo.length; i++) {
-      var l = todo[i];
-      buildLine = 'Teaching topic ' + (i + 1) + ' of ' + todo.length + ': ' + l.title; await refresh();
-      try {
-        await callBuilder({step: 'topic', file_id: fileId, lesson_id: l.id}); bad = 0;
-        await refresh();
-        buildLine = 'Writing questions for: ' + l.title; await refresh();
-        var rem = 1, n = 0;
-        while (rem > 0 && n < 8) { var q = await callBuilder({step: 'questions', lesson_id: l.id}); rem = q.remaining; n++; }
-      } catch (e) { fails++; bad++; lastErr = (e && e.message) || 'Unknown error'; await refresh(); if (bad >= 2) break; }
+    var part = 0, lessons = [];
+    for (var guard = 0; guard < 6; guard++) {
+      var p = await callBuilder({step: 'plan', file_id: fileId, part: part});
+      lessons = p.lessons || lessons; await refresh();
+      if (p.done) break;
+      part = p.next; buildLine = 'Planning the topics (part ' + (part + 1) + ')';
     }
+    if (!lessons.length) throw new Error('No topics were created. Check that the newest lesson-builder is deployed.');
+    var todo = lessons.filter(function (l) { return l.status !== 'ready'; }), idx = 0, bad = 0, total = todo.length, doneN = 0;
+    var worker = async function () {
+      while (idx < todo.length && bad < 3) {
+        var l = todo[idx++];
+        buildLine = 'Teaching ' + total + ' topics (' + doneN + ' done): ' + l.title; await refresh();
+        try {
+          await callBuilder({step: 'topic', file_id: fileId, lesson_id: l.id}); bad = 0; doneN++;
+          await refresh();
+          var rem = 1, n = 0;
+          while (rem > 0 && n < 8) { var q = await callBuilder({step: 'questions', lesson_id: l.id}); rem = q.remaining; n++; }
+        } catch (e) { fails++; bad++; lastErr = (e && e.message) || 'Unknown error'; await refresh(); }
+      }
+    };
+    await Promise.all([worker(), worker()]); // two topics at the same time
   } catch (e) { fails++; lastErr = (e && e.message) || 'Unknown error'; }
   building = 0; buildLine = '';
   say(fails ? 'Some topics did not finish: ' + lastErr + ' Tap Build lessons again to continue where it stopped.' : 'All topics are ready.', !fails);

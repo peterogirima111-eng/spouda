@@ -452,15 +452,28 @@ async function readNotesFile(file) {
       try { var wr = await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'); window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(await wr.blob()); }
       catch (e2) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }
       var pdf = await window.pdfjsLib.getDocument({data: await file.arrayBuffer()}).promise, parts = [];
-      for (var i = 1; i <= pdf.numPages; i++) { var pg = await pdf.getPage(i), tc = await pg.getTextContent(); parts.push(tc.items.map(function (x) { return x.str; }).join(' ')); }
-      text = parts.join('\n\n');
+      var precs = [], pneed = [];
+      for (var i = 1; i <= pdf.numPages; i++) {
+        var pg = await pdf.getPage(i), tc = await pg.getTextContent(), prec = {t: tc.items.map(function (x) { return x.str; }).join(' ').trim()};
+        precs.push(prec);
+        if (prec.t.length < 40) pneed.push({rec: prec, get: pdfPagePic.bind(null, pg)});
+      }
+      if (pneed.length) await scanPictures(pneed, say2);
+      text = precs.map(function (r) { return r.t; }).join('\n\n');
     } else if (/\.pptx$/.test(name)) {
       if (!window.JSZip) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
       var pz = await window.JSZip.loadAsync(await file.arrayBuffer()), pn = function (re) { return Object.keys(pz.files).filter(function (k) { return re.test(k); }).sort(function (a, b) { return parseInt(a.match(/(\d+)\.xml$/)[1], 10) - parseInt(b.match(/(\d+)\.xml$/)[1], 10); }); };
       var pget = async function (k) { var x = await pz.file(k).async('string'), o = []; x.split(/<\/a:p>/).forEach(function (para) { var t = (para.match(/<a:t[^>]*>[^<]*<\/a:t>/g) || []).map(function (m) { return m.replace(/<[^>]+>/g, ''); }).join(''); if (t.trim()) o.push(t.trim()); }); return o.join('\n').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'"); };
       var slides = pn(/^ppt\/slides\/slide\d+\.xml$/), notes = {}, pp = [];
       for (var ni = 0, nl = pn(/^ppt\/notesSlides\/notesSlide\d+\.xml$/); ni < nl.length; ni++) notes[nl[ni].match(/(\d+)\.xml$/)[1]] = await pget(nl[ni]);
-      for (var si = 0; si < slides.length; si++) { var sn = slides[si].match(/(\d+)\.xml$/)[1], st2 = await pget(slides[si]), nt = (notes[sn] || '').replace(/^\d+$/gm, '').trim(); if (st2 || nt) pp.push('Slide ' + (si + 1) + '\n' + st2 + (nt ? '\nSpeaker notes: ' + nt : '')); }
+      var sd = [], sneed = [];
+      for (var si = 0; si < slides.length; si++) {
+        var sn = slides[si].match(/(\d+)\.xml$/)[1], st2 = await pget(slides[si]), nt = (notes[sn] || '').replace(/^\d+$/gm, '').trim(), srec = {n: si + 1, t: st2, nt: nt};
+        sd.push(srec);
+        if (st2.length < 40) sneed.push({rec: srec, get: slidePic.bind(null, pz, sn)});
+      }
+      if (sneed.length) await scanPictures(sneed, say2);
+      sd.forEach(function (r) { if (r.t || r.nt) pp.push('Slide ' + r.n + '\n' + r.t + (r.nt ? '\nSpeaker notes: ' + r.nt : '')); });
       text = pp.join('\n\n');
     } else { say2('Use a PDF, Word (.docx), PowerPoint (.pptx) or text file. Old .doc and .ppt files are not supported.'); return; }
   } catch (e) { say2((e && e.message) || 'Could not read that file. Paste the text instead.'); return; }
@@ -470,6 +483,58 @@ async function readNotesFile(file) {
   if ($('m_body')) $('m_body').value = text;
   if ($('m_title') && !$('m_title').value.trim()) $('m_title').value = file.name.replace(/\.[^.]+$/, '');
   say2('Ready: ' + text.length.toLocaleString() + ' characters from ' + file.name + '. Tap Save notes.');
+}
+// ---- Scanner: copies the text out of slide / page pictures with the vision AI (three lanes at once) ----
+var SCAN_PROMPT = 'You copy text out of one lecture slide or page picture. Write every word you can read, in reading order, exactly as printed, one line per line of text. If there is a diagram, add one line that starts with "Diagram labels:" and list the labels you can read. Do not explain, do not add anything that is not on the picture. If there is no readable text at all, answer only: NO TEXT';
+async function slidePic(pz, sn) {
+  var rf = pz.file('ppt/slides/_rels/slide' + sn + '.xml.rels');
+  if (!rf) return null;
+  var xml = await rf.async('string'), re = /Target="([^"]*media\/[^"]+\.(?:jpe?g|png|gif|webp|bmp))"/gi, m, best = null;
+  while ((m = re.exec(xml))) {
+    var path = 'ppt/media/' + m[1].split('media/')[1], f = pz.file(path);
+    if (!f) continue;
+    var buf = await f.async('arraybuffer'), ext = path.split('.').pop().toLowerCase();
+    if (!best || buf.byteLength > best.size) best = {size: buf.byteLength, blob: new Blob([buf], {type: 'image/' + (ext === 'jpg' ? 'jpeg' : ext)})};
+  }
+  return best ? best.blob : null;
+}
+async function pdfPagePic(pg) {
+  var vp = pg.getViewport({scale: 1.5}), cv = document.createElement('canvas');
+  cv.width = vp.width; cv.height = vp.height;
+  await pg.render({canvasContext: cv.getContext('2d'), viewport: vp}).promise;
+  return new Promise(function (res) { cv.toBlob(res, 'image/jpeg', 0.85); });
+}
+async function toJpegUrl(blob) {
+  var bm = await createImageBitmap(blob), sc = Math.min(1, 1400 / Math.max(bm.width, bm.height)), cv = document.createElement('canvas');
+  cv.width = Math.round(bm.width * sc); cv.height = Math.round(bm.height * sc);
+  var cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); cx.drawImage(bm, 0, 0, cv.width, cv.height);
+  return cv.toDataURL('image/jpeg', 0.8);
+}
+async function scanOne(blob, lane) {
+  var url = await toJpegUrl(blob);
+  var r = await sb.functions.invoke('ai-router', {body: {task: 'vision', lane: lane, system: SCAN_PROMPT, max_tokens: 1500,
+    messages: [{role: 'user', content: [{type: 'image_url', image_url: {url: url}}, {type: 'text', text: 'Copy the text of this slide.'}]}]}});
+  if (r.error) { var m = ''; try { m = (await r.error.context.json()).error; } catch (e) {} throw new Error(m || 'The scan did not answer.'); }
+  return String((r.data && r.data.text) || '').trim();
+}
+async function scanPictures(items, say2) {
+  var idx = 0, done = 0, stop = '', got = 0;
+  var worker = async function (lane) {
+    while (idx < items.length && !stop) {
+      var it = items[idx++], txt = '', blob = null;
+      try { blob = await it.get(); } catch (e) { blob = null; }
+      if (blob) {
+        for (var t = 0; t < 2 && !txt && !stop; t++) {
+          try { txt = await scanOne(blob, lane); } catch (e) { var em = (e && e.message) || ''; if (/used your AI questions/.test(em)) stop = em; }
+        }
+      }
+      if (txt && !/^NO TEXT/i.test(txt)) { it.rec.t = (txt + (it.rec.t ? '\n' + it.rec.t : '')).trim(); got++; }
+      done++; say2('Scanning pictures: ' + done + ' of ' + items.length + '...');
+    }
+  };
+  await Promise.all([worker('A'), worker('B'), worker('C')]);
+  if (stop) throw new Error('Scanning stopped after ' + done + ' of ' + items.length + ': ' + stop + ' Ask the admin to raise DAILY_CAP_VISION, then upload again.');
+  if (!got && items.length) throw new Error('The scan found no text. Check that the vision models are working in Admin, AI check.');
 }
 async function addMat() {
   var t = $('m_title').value.trim(), c = $('m_body').value.trim();

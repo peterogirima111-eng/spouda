@@ -270,8 +270,91 @@ function progBar(c) { var p = D.prog[c.id] || {total: 0, taught: 0}; return '<di
 async function openCourse(id) {
   cur = D.courses.filter(function (c) { return c.id === id; })[0]; if (!cur) return;
   var a = await sb.from('lecturer_materials').select('id,title,kind,created_at').eq('user_id', U.id).eq('course_id', id).order('created_at', {ascending: false});
-  mats = a.data || []; view = 'course'; msg = ''; render(); window.scrollTo(0, 0);
+  mats = a.data || []; await loadLessons(id); view = 'course'; msg = ''; render(); window.scrollTo(0, 0);
 }
+/* ---------- study: lessons (slice 1) ---------- */
+var ls = {list: [], lesson: null, chunks: [], qs: {}, i: 0, qi: 0, phase: 'read', picked: -1, typed: '', shown: false, voice: false, right: 0, wrong: 0, saved: 0};
+function stopVoice() { try { window.speechSynthesis.cancel(); } catch (e) {} }
+function speakChunk() {
+  stopVoice(); if (!ls.voice || !('speechSynthesis' in window)) return;
+  var c = ls.chunks[ls.i]; if (!c) return;
+  var u = new SpeechSynthesisUtterance(c.title + '. ' + c.body); u.lang = 'en-GB'; u.rate = 0.95; window.speechSynthesis.speak(u);
+}
+async function loadLessons(courseId) {
+  var r = await sb.from('lessons').select('id,title,status').eq('course_id', courseId).order('created_at');
+  ls.list = r.error ? [] : (r.data || []);
+}
+async function openLesson(id) {
+  var L = ls.list.filter(function (x) { return x.id === id; })[0]; if (!L) return;
+  var a = await sb.from('lesson_chunks').select('id,ord,title,body,textbook_note').eq('lesson_id', id).order('ord');
+  if (a.error || !(a.data || []).length) { say('This lesson is still being prepared. Please try again soon.'); render(); return; }
+  var q = await sb.from('recall_questions').select('id,chunk_id,kind,question,options,correct_index,model_answer,explanation').in('chunk_id', a.data.map(function (c) { return c.id; }));
+  var p = await sb.from('lesson_progress').select('chunk_ord').eq('user_id', U.id).eq('lesson_id', id).maybeSingle();
+  ls.qs = {}; (q.data || []).forEach(function (x) { (ls.qs[x.chunk_id] = ls.qs[x.chunk_id] || []).push(x); });
+  ls.lesson = L; ls.chunks = a.data; ls.i = Math.min(p.data ? p.data.chunk_ord : 0, a.data.length - 1);
+  ls.phase = 'read'; ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false; ls.right = 0; ls.wrong = 0; ls.saved = 0;
+  view = 'lesson'; msg = ''; render(); window.scrollTo(0, 0); speakChunk();
+}
+function lsQ() { var c = ls.chunks[ls.i]; return c ? (ls.qs[c.id] || [])[ls.qi] : null; }
+function lsGoQuiz() { ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false; if (lsQ()) ls.phase = 'quiz'; else { lsAdvance(); return; } render(); window.scrollTo(0, 0); }
+async function lsAdvance() {
+  ls.i++; ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false;
+  await sb.from('lesson_progress').upsert({user_id: U.id, lesson_id: ls.lesson.id, chunk_ord: Math.min(ls.i, ls.chunks.length - 1), updated_at: new Date().toISOString()}, {onConflict: 'user_id,lesson_id'});
+  if (ls.i >= ls.chunks.length) { ls.phase = 'done'; stopVoice(); await sb.from('lesson_progress').upsert({user_id: U.id, lesson_id: ls.lesson.id, chunk_ord: 0, updated_at: new Date().toISOString()}, {onConflict: 'user_id,lesson_id'}); }
+  else { ls.phase = 'read'; speakChunk(); }
+  render(); window.scrollTo(0, 0);
+}
+// A missed or partly right answer always becomes a flashcard. The student cannot undo it.
+async function lsMiss(q) {
+  var back = q.kind === 'mcq' ? (q.options || [])[q.correct_index] : q.model_answer;
+  if (q.explanation) back += '\n\n' + q.explanation;
+  var r = await sb.from('flashcards').insert({user_id: U.id, course_id: cur.id, question: q.question, answer: back, origin: 'manual', step: 0, due_date: addDays(1)});
+  if (r.error) say('Could not save the flashcard: ' + r.error.message); else ls.saved++;
+  ls.wrong++;
+}
+async function lsPick(i) { var q = lsQ(); if (!q || ls.shown) return; ls.picked = i; ls.shown = true; if (i === q.correct_index) ls.right++; else await lsMiss(q); render(); }
+async function lsRate(v) { var q = lsQ(); if (!q) return; if (v === 'good') ls.right++; else await lsMiss(q); ls.picked = v; render(); }
+async function lsCont() { var c = ls.chunks[ls.i]; if (ls.qi + 1 < (ls.qs[c.id] || []).length) { ls.qi++; ls.picked = -1; ls.typed = ''; ls.shown = false; render(); window.scrollTo(0, 0); } else await lsAdvance(); }
+function lessonCard() {
+  var rows = ls.list.map(function (x) {
+    var ready = x.status === 'ready';
+    return '<button class="tap" data-a="lesson" data-v="' + esc(x.id) + '"' + (ready ? '' : ' disabled') + ' style="display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:60px"><span style="font-weight:700;font-size:15px;line-height:1.3">' + esc(x.title) + '</span><span style="flex:0 0 88px;text-align:center;font-size:12px;font-weight:700;padding:6px 0;border-radius:999px;background:var(--fill);color:' + (ready ? 'var(--aq)' : 'var(--tx2)') + '">' + (ready ? 'Ready' : 'Preparing') + '</span></button>';
+  }).join('');
+  return '<div style="display:flex;flex-direction:column;gap:10px"><div class="lbl" style="padding:0 4px">Lessons</div>' + (rows || '<div class="card sub" style="font-size:13.5px">No lessons for this course yet. They appear here as soon as they are built.</div>') + '</div>';
+}
+V.lesson = function () {
+  var L = ls.lesson, n = ls.chunks.length, c = ls.chunks[ls.i], done = ls.phase === 'done';
+  var pct = Math.round((done ? n : ls.i) / n * 100);
+  var head = '<div class="top" style="justify-content:flex-start;gap:12px;padding:4px"><button class="back" data-a="lsquit" aria-label="Leave lesson">&lsaquo;</button><div style="flex:1;min-width:0"><div class="sub" style="font-size:13px">' + esc(L.title) + '</div><div class="bar" style="margin-top:6px"><b style="width:' + pct + '%"></b></div></div></div>' + banner();
+  if (done) {
+    return head + '<div class="card"><h2>Lesson complete</h2><div class="sub" style="margin-top:6px;font-size:14px;line-height:1.5">' + plural(ls.right, 'answer') + ' right and ' + ls.wrong + ' to review.' + (ls.saved ? ' ' + plural(ls.saved, 'flashcard') + ' saved. ' + (ls.saved === 1 ? 'It returns' : 'They return') + ' tomorrow.' : '') + '</div></div>'
+      + '<button class="btn" data-a="lsquit">Back to course</button>';
+  }
+  if (ls.phase === 'read') {
+    return head + '<div class="card"><div class="lbl">Part ' + (ls.i + 1) + ' of ' + n + '</div><h2 style="font-size:20px;margin-top:6px;line-height:1.3">' + esc(c.title) + '</h2><div style="font-size:17px;line-height:1.65;margin-top:10px;white-space:pre-line;color:var(--body2)">' + esc(c.body) + '</div></div>'
+      + (c.textbook_note ? '<div class="card sub" style="font-size:13px">Added from textbook: ' + esc(c.textbook_note) + '</div>' : '')
+      + '<div style="display:grid;grid-template-columns:1fr 1.4fr;gap:10px;position:sticky;bottom:12px"><button class="ghost" data-a="lsvoice" style="' + (ls.voice ? 'border-color:var(--aq);color:var(--aq)' : '') + '">' + (ls.voice ? 'Voice on' : 'Read aloud') + '</button><button class="btn" data-a="lsnext">' + ((ls.qs[c.id] || []).length ? 'Quick check' : 'Next') + '</button></div>';
+  }
+  var q = lsQ(), qcard = '<div class="card"><div class="lbl">Quick check</div><div style="font-size:18px;line-height:1.5;font-weight:600;margin-top:6px">' + esc(q.question) + '</div></div>';
+  var last = ls.qi + 1 >= (ls.qs[c.id] || []).length && ls.i + 1 >= n, go = '<button class="btn" data-a="lscont">' + (last ? 'Finish lesson' : 'Continue') + '</button>';
+  var note = function (ok) { return ok ? '' : '<div class="sub" style="margin-top:8px">Saved to your flashcards. It returns tomorrow.</div>'; };
+  var expl = q.explanation ? '<div style="font-size:14px;line-height:1.5;margin-top:6px;color:var(--body2)">' + esc(q.explanation) + '</div>' : '';
+  if (q.kind === 'mcq') {
+    var ops = (q.options || []).map(function (t, i) {
+      var cls = ''; if (ls.shown) { if (i === q.correct_index) cls = ' ok'; else if (i === ls.picked) cls = ' bad'; }
+      return '<button class="op' + cls + '" data-a="lspick" data-v="' + i + '"' + (ls.shown ? ' disabled' : '') + '><span class="ltr">' + String.fromCharCode(65 + i) + '</span><span style="flex:1">' + esc(t) + '</span></button>';
+    }).join('');
+    var okp = ls.picked === q.correct_index;
+    return head + qcard + '<div style="display:flex;flex-direction:column;gap:8px">' + ops + '</div>'
+      + (ls.shown ? '<div class="card"><div class="h2" style="color:' + (okp ? 'var(--okc)' : 'var(--err)') + '">' + (okp ? 'Correct' : 'Not quite: the answer is ' + String.fromCharCode(65 + q.correct_index)) + '</div>' + expl + note(okp) + '</div>' + go : '');
+  }
+  if (!ls.shown) return head + qcard + '<textarea class="in" id="ls_in" rows="4" placeholder="Answer in your own words">' + esc(ls.typed) + '</textarea><button class="btn" data-a="lsshow">Show answer</button>';
+  var rated = ls.picked !== -1;
+  return head + qcard + '<div class="card"><div class="h2" style="color:var(--okc)">Model answer</div><div style="font-size:15px;line-height:1.55;margin-top:6px;white-space:pre-line">' + esc(q.model_answer) + '</div>' + expl + '</div>'
+    + (rated ? (ls.picked === 'good' ? '' : '<div class="card sub">Saved to your flashcards. It returns tomorrow.</div>') + go
+      : '<div class="lbl">How did your answer compare?</div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"><button class="ghost" data-a="lsrate" data-v="miss" style="color:var(--err)">Missed</button><button class="ghost" data-a="lsrate" data-v="part">Partly</button><button class="btn" data-a="lsrate" data-v="good" style="min-height:48px;box-shadow:none">Got it</button></div>');
+};
+
 function loadScript(src) { return new Promise(function (ok, no) { var t = document.createElement('script'); t.src = src; t.onload = ok; t.onerror = function () { no(new Error('Could not load the file reader. Check your internet or paste the text instead.')); }; document.head.appendChild(t); }); }
 async function readNotesFile(file) {
   var st = $('m_status'), say2 = function (t) { if (st) st.textContent = t; };
@@ -863,10 +946,9 @@ V.courses = function () {
 };
 V.course = function () {
   var list = mats.map(function (m) { return '<div class="row"><div style="flex:1"><div style="font-size:14.5px;font-weight:600">' + esc(m.title) + '</div><div class="sub">' + esc(new Date(m.created_at).toLocaleDateString()) + '</div></div><button class="link danger" data-a="delMat" data-v="' + esc(m.id) + '">Delete</button></div>'; }).join('');
-  return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tab" data-v="courses" aria-label="Back">&lsaquo;</button><div><div class="sub" style="font-size:13px">Course</div><h1>' + esc(cur.name) + '</h1></div></div>' + banner()
+  return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tab" data-v="courses" aria-label="Back">&lsaquo;</button><div><div class="sub" style="font-size:13px">Course</div><h1>' + esc(cur.name) + '</h1></div></div>' + banner() + lessonCard()
     + '<div class="card"><h2>Lecturer material</h2><div class="sub" style="margin:4px 0 10px">Upload your lecturer notes (PDF, Word or text) or paste a transcript of the recording. They stay private to you.</div>' + (list || '<div class="sub" style="padding:6px 0">Nothing added yet.</div>') + '</div>'
-    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>Add lecturer notes</h2><label class="fld">Title<input class="in" id="m_title" placeholder="e.g. Week 3 lecture"></label><label class="fld">Upload a file (PDF, Word or text)<input class="in" type="file" data-f="matfile" style="padding:12px 14px;height:auto"></label><div class="sub" id="m_status" style="font-size:13px">Or paste the notes below.</div><label class="fld">Notes text<textarea class="in" id="m_body" rows="6" placeholder="Paste the notes here"></textarea></label><button class="btn" data-a="addMat">Save notes</button></div>'
-    + '<div class="card full"><h2>Topics and lessons</h2><div class="sub" style="margin-top:4px;font-size:13.5px">The topic list from your lecturer notes, and the lessons that fill in the textbook detail, arrive in the next build.</div></div>';
+    + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>Add lecturer notes</h2><label class="fld">Title<input class="in" id="m_title" placeholder="e.g. Week 3 lecture"></label><label class="fld">Upload a file (PDF, Word or text)<input class="in" type="file" data-f="matfile" style="padding:12px 14px;height:auto"></label><div class="sub" id="m_status" style="font-size:13px">Or paste the notes below.</div><label class="fld">Notes text<textarea class="in" id="m_body" rows="6" placeholder="Paste the notes here"></textarea></label><button class="btn" data-a="addMat">Save notes</button></div>';
 };
 V.practice = function () {
   var h = '<div style="padding:4px"><div class="sub" style="font-size:13px">Active recall</div><h1>Practice</h1></div>' + banner();
@@ -1158,15 +1240,15 @@ V.admin = function () {
     + '<button class="btn" data-a="addCourse">Add course to ticked departments</button></div>'
     + '<div class="card full"><h2>What is set up</h2><div class="sub" style="margin-top:4px">Tap a name to open or close it. Edit renames, Delete removes.</div>' + (tree || '<div class="sub" style="margin-top:6px">Nothing yet. Start with step 1.</div>') + '</div>';
 };
-var TITLES = {auth: 'Log in', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', plan: 'Plan', me: 'Me', admin: 'Admin', onboard: 'Set up your courses'};
-var TITLES = {auth: 'Log in', reset: 'New password', setup: 'Setup', onboard: 'Choose your school', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', plan: 'Plan', me: 'Me', admin: 'Admin'};
+var TITLES = {auth: 'Log in', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', lesson: 'Lesson', plan: 'Plan', me: 'Me', admin: 'Admin', onboard: 'Set up your courses'};
+var TITLES = {auth: 'Log in', reset: 'New password', setup: 'Setup', onboard: 'Choose your school', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', lesson: 'Lesson', plan: 'Plan', me: 'Me', admin: 'Admin'};
 function render() {
   document.title = (TITLES[view] || 'Study') + ' | Spoudaz\u014d';
   document.title = (TITLES[view] ? TITLES[view] + ' \u00b7 ' : '') + 'Spoudaz\u014d';
-  var authed = !!U && ['home', 'courses', 'course', 'practice', 'run', 'results', 'plan', 'me', 'admin'].indexOf(view) > -1;
-  $('app').className = 'wrap' + (!authed ? ' solo' : (view === 'run' || view === 'results') ? ' narrow' : '');
+  var authed = !!U && ['home', 'courses', 'course', 'practice', 'run', 'results', 'lesson', 'plan', 'me', 'admin'].indexOf(view) > -1;
+  $('app').className = 'wrap' + (!authed ? ' solo' : (view === 'run' || view === 'results' || view === 'lesson') ? ' narrow' : '');
   $('app').innerHTML = V[view]();
-  $('nav').hidden = !authed || view === 'run'; if (authed && view !== 'run') $('nav').innerHTML = nav();
+  $('nav').hidden = !authed || view === 'run' || view === 'lesson'; if (authed && view !== 'run' && view !== 'lesson') $('nav').innerHTML = nav();
 }
 
 /* ---------- events ---------- */
@@ -1189,6 +1271,14 @@ document.addEventListener('click', async function (e) {
   else if (a === 'logout') { await sb.auth.signOut(); }
   else if (a === 'theme') setTheme(v);
   else if (a === 'course') await openCourse(v);
+  else if (a === 'lesson') await openLesson(v);
+  else if (a === 'lsvoice') { ls.voice = !ls.voice; if (ls.voice) speakChunk(); else stopVoice(); render(); }
+  else if (a === 'lsnext') { stopVoice(); lsGoQuiz(); }
+  else if (a === 'lspick') await lsPick(parseInt(v, 10));
+  else if (a === 'lsshow') { ls.typed = ($('ls_in') || {}).value || ''; ls.shown = true; render(); }
+  else if (a === 'lsrate') await lsRate(v);
+  else if (a === 'lscont') await lsCont();
+  else if (a === 'lsquit') { stopVoice(); await openCourse(cur.id); }
   else if (a === 'addMat') await addMat();
   else if (a === 'delMat') { if (window.confirm('Delete these notes?')) { await sb.from('lecturer_materials').delete().eq('id', v); await openCourse(cur.id); } }
   else if (a === 'tab') {

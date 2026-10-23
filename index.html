@@ -277,7 +277,7 @@ async function openCourse(id) {
   var a = await sb.from('lecturer_materials').select('id,title,kind,created_at').eq('user_id', U.id).eq('course_id', id).order('created_at', {ascending: false});
   mats = a.data || [];
   var cf = await sb.from('course_files').select('id,title,content_hash,created_at').eq('course_id', id).order('created_at', {ascending: false}); cfiles = cf.error ? [] : (cf.data || []);
-  await loadLessons(id); view = 'course'; msg = ''; render(); window.scrollTo(0, 0); pollN = 0; if (ls.list.some(busy2)) pollLessons();
+  await loadLessons(id); view = 'course'; msg = ''; render(); window.scrollTo(0, 0); pollN = 0;
 }
 /* ---------- study: lessons (slice 1) ---------- */
 var sp = {id: null, mode: 'both', ans: 'tap', len: 'quick'};
@@ -293,22 +293,54 @@ function speakChunk() {
   var u = new SpeechSynthesisUtterance(c.title + '. ' + c.body); u.lang = 'en-GB'; u.rate = 0.95; window.speechSynthesis.speak(u);
 }
 var building = 0;
-function stalled(x) { return x.status === 'preparing' && x.created_at && Date.now() - new Date(x.created_at).getTime() > 20 * 60000; }
-function busy2(x) { return x.status === 'preparing' && !stalled(x); }
+var buildLine = '';
+function stalled(x) { return x.status === 'preparing' && !building; }
+function busy2(x) { return x.status === 'preparing' && !!building; }
 function buildCard() {
   var tot = ls.list.length, rd = ls.list.filter(function (x) { return x.status === 'ready'; }).length, prep = ls.list.some(busy2);
   if (!building && !prep) return '';
-  var pct = tot ? Math.round(rd / tot * 100) : 6, line = !tot ? 'Reading the file and planning the topics' : rd + ' of ' + tot + ' topics ready';
-  return '<div class="card"><h2>Building lessons</h2><div class="sub" style="margin:6px 0 10px;font-size:14px">' + line + ' \u00b7 <span id="bt">0s</span></div><div class="bar"><b style="width:' + pct + '%"></b></div><div class="sub" style="margin-top:8px;font-size:12.5px">You can leave this page. Ready topics can be opened while the rest are still building.</div></div>';
+  var pct = tot ? Math.round(rd / tot * 100) : 6, line = (buildLine || 'Working') + (tot ? ' \u00b7 ' + rd + ' of ' + tot + ' topics ready' : '');
+  return '<div class="card"><h2>Building lessons</h2><div class="sub" style="margin:6px 0 10px;font-size:14px">' + line + ' \u00b7 <span id="bt">0s</span></div><div class="bar"><b style="width:' + pct + '%"></b></div><div class="sub" style="margin-top:8px;font-size:12.5px">Keep the app open until this finishes. Ready topics can already be opened.</div></div>';
 }
 setInterval(function () { var e = $('bt'); if (e && building) { var t = Math.floor((Date.now() - building) / 1000); e.textContent = Math.floor(t / 60) + 'm ' + (t % 60) + 's'; } }, 1000);
+async function callBuilder(body) {
+  var r = await sb.functions.invoke('lesson-builder', {body: body});
+  if (r.error) { var m = ''; try { m = (await r.error.context.json()).error; } catch (e) {} throw new Error(m || 'The builder did not answer. Check that lesson-builder is deployed.'); }
+  if (r.data && r.data.error) throw new Error(r.data.error);
+  return r.data || {};
+}
+async function runBuild(fileId) {
+  if (building || !cur) return;
+  var cid = cur.id, fails = 0, bad = 0, lastErr = '';
+  var refresh = async function () { if (view === 'course' && cur && cur.id === cid) { await loadLessons(cid); render(); } };
+  building = Date.now(); buildLine = 'Reading the file and planning the topics'; say('', true); render();
+  try {
+    var p = await callBuilder({step: 'plan', file_id: fileId});
+    await refresh();
+    var todo = (p.lessons || []).filter(function (l) { return l.status !== 'ready'; });
+    for (var i = 0; i < todo.length; i++) {
+      var l = todo[i];
+      buildLine = 'Teaching topic ' + (i + 1) + ' of ' + todo.length + ': ' + l.title; await refresh();
+      try {
+        await callBuilder({step: 'topic', file_id: fileId, lesson_id: l.id}); bad = 0;
+        await refresh();
+        buildLine = 'Writing questions for: ' + l.title; await refresh();
+        var rem = 1, n = 0;
+        while (rem > 0 && n < 8) { var q = await callBuilder({step: 'questions', lesson_id: l.id}); rem = q.remaining; n++; }
+      } catch (e) { fails++; bad++; lastErr = (e && e.message) || 'Unknown error'; await refresh(); if (bad >= 2) break; }
+    }
+  } catch (e) { fails++; lastErr = (e && e.message) || 'Unknown error'; }
+  building = 0; buildLine = '';
+  say(fails ? 'Some topics did not finish: ' + lastErr + ' Tap Build lessons again to continue where it stopped.' : 'All topics are ready.', !fails);
+  await refresh(); if (view === 'course') render();
+}
 var pollN = 0;
 async function pollLessons() {
   if (view !== 'course' || !cur || pollN > 120) return; pollN++;
   await new Promise(function (ok) { setTimeout(ok, 6000); });
   if (view !== 'course' || !cur) return;
   await loadLessons(cur.id); render();
-  if (ls.list.some(busy2) || (building && Date.now() - building < 180000)) pollLessons(); else { pollN = 0; building = 0; render(); }
+  if (ls.list.some(busy2) || (building && Date.now() - building < 180000)) pollLessons(); else { pollN = 0; render(); }
 }
 async function loadLessons(courseId) {
   var r = await sb.from('lessons').select('id,title,status,created_at').eq('course_id', courseId).order('created_at');
@@ -348,7 +380,7 @@ async function lsRate(v) { var q = lsQ(); if (!q) return; if (v === 'good') ls.r
 async function lsCont() { var c = ls.chunks[ls.i]; if (ls.qi + 1 < (ls.qs[c.id] || []).length) { ls.qi++; ls.picked = -1; ls.typed = ''; ls.shown = false; render(); window.scrollTo(0, 0); } else await lsAdvance(); }
 function lessonCard() {
   var rows = ls.list.map(function (x) {
-    var ready = x.status === 'ready', pc = ls.prog[x.id], st = x.status === 'failed' ? 'Failed' : stalled(x) ? 'Stalled' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
+    var ready = x.status === 'ready', pc = ls.prog[x.id], st = x.status === 'failed' ? 'Failed' : stalled(x) ? 'Not finished' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
     return '<button class="tap" data-a="lesson" data-v="' + esc(x.id) + '"' + (ready ? '' : ' disabled') + ' style="display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:60px"><span style="font-weight:700;font-size:15px;line-height:1.3">' + esc(x.title) + '</span><span style="flex:0 0 96px;text-align:center;font-size:12px;font-weight:700;padding:6px 0;border-radius:999px;background:var(--fill);color:' + (st === 'Preparing' ? 'var(--tx2)' : 'var(--aq)') + '">' + st + '</span></button>';
   }).join('');
   return '<div style="display:flex;flex-direction:column;gap:10px"><div class="lbl" style="padding:0 4px">Topics</div>' + (rows || '<div class="card sub" style="font-size:13.5px">No topics yet. They appear here as soon as the first one is built.</div>') + '</div>';
@@ -1323,7 +1355,7 @@ document.addEventListener('click', async function (e) {
   else if (a === 'theme') setTheme(v);
   else if (a === 'course') await openCourse(v);
   else if (a === 'lesson') { sp.id = v; view = 'start'; msg = ''; render(); window.scrollTo(0, 0); }
-  else if (a === 'buildLesson') { building = Date.now(); say('', true); render(); var bl = await sb.functions.invoke('lesson-builder', {body: {file_id: v}}); if (bl.error || (bl.data && bl.data.error)) { building = 0; say((bl.data && bl.data.error) || 'Could not start the build. Check that lesson-builder is deployed.'); render(); } else pollLessons(); }
+  else if (a === 'buildLesson') { runBuild(v); }
   else if (a === 'sp') { var kv = v.split(':'); sp[kv[0]] = kv[1]; saveSp(); render(); }
   else if (a === 'spback') { view = 'course'; render(); }
   else if (a === 'spgo') { ls.voice = sp.mode !== 'read'; await openLesson(sp.id); if (view === 'lesson' && ls.voice) speakChunk(); }

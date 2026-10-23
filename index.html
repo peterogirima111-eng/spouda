@@ -412,7 +412,7 @@ V.lesson = function () {
   }
   if (ls.phase === 'read') {
     return head + '<div class="card"><div class="lbl">Part ' + (ls.i + 1) + ' of ' + n + '</div><h2 style="font-size:20px;margin-top:6px;line-height:1.3">' + esc(c.title) + '</h2><div style="font-size:17px;line-height:1.65;margin-top:10px;white-space:pre-line;color:var(--body2)">' + esc(c.body) + '</div></div>'
-      + (c.textbook_note ? '<div class="card sub" style="font-size:13px">Added from textbook: ' + esc(c.textbook_note) + '</div>' : '')
+      + (c.textbook_note ? '<div class="card sub" style="font-size:13px">' + (c.textbook_note === 'Added from textbook' ? 'Added from textbook' : 'Added from textbook: ' + esc(c.textbook_note)) + '</div>' : '')
       + '<div style="display:grid;grid-template-columns:1fr 1.4fr;gap:10px;position:sticky;bottom:12px"><button class="ghost" data-a="lsvoice" style="' + (ls.voice ? 'border-color:var(--aq);color:var(--aq)' : '') + '">' + (ls.voice ? 'Voice on' : 'Read aloud') + '</button><button class="btn" data-a="lsnext">' + ((ls.qs[c.id] || []).length ? 'Quick check' : 'Next') + '</button></div>';
   }
   var q = lsQ(), qcard = '<div class="card"><div class="lbl">Quick check</div><div style="font-size:18px;line-height:1.5;font-weight:600;margin-top:6px">' + esc(q.question) + '</div></div>';

@@ -280,12 +280,12 @@ async function openCourse(id) {
   await loadLessons(id); view = 'course'; msg = ''; render(); window.scrollTo(0, 0); pollN = 0;
 }
 /* ---------- study: lessons (slice 1) ---------- */
-var sp = {id: null, mode: 'both', ans: 'tap', len: 'quick'};
+var sp = {from: '', id: null, mode: 'both', ans: 'tap', len: 'quick'};
 try { var spSaved = JSON.parse(localStorage.getItem('spouda-start') || '{}'); ['mode', 'ans', 'len'].forEach(function (k) { if (spSaved[k]) sp[k] = spSaved[k]; }); } catch (e) {}
 function saveSp() { try { localStorage.setItem('spouda-start', JSON.stringify({mode: sp.mode, ans: sp.ans, len: sp.len})); } catch (e) {} }
 var cfiles = [];
 async function sha(t) { var b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(t).toLowerCase().replace(/\s+/g, ' ').trim())); return Array.from(new Uint8Array(b)).map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }
-var ls = {prog: {}, list: [], lesson: null, chunks: [], qs: {}, i: 0, qi: 0, phase: 'read', picked: -1, typed: '', shown: false, voice: false, right: 0, wrong: 0, saved: 0};
+var ls = {bl: {text: '', res: null, busy: false}, fy: {text: '', res: null, busy: false}, prog: {}, list: [], lesson: null, chunks: [], qs: {}, i: 0, qi: 0, phase: 'read', picked: -1, typed: '', shown: false, voice: false, right: 0, wrong: 0, saved: 0};
 function stopVoice() { try { window.speechSynthesis.cancel(); } catch (e) {} }
 function speakChunk() {
   stopVoice(); if (!ls.voice || !('speechSynthesis' in window)) return;
@@ -309,6 +309,91 @@ async function callBuilder(body) {
   if (r.data && r.data.error) throw new Error(r.data.error);
   return r.data || {};
 }
+// ---- Study from a textbook: textbook -> chapter -> topic ----
+var tb = {level: 'books', books: [], book: null, chapters: [], chapter: null, topics: [], lessons: {}, line: '', busy: 0};
+function tbCard() {
+  return '<button class="tap" data-a="tbOpen" style="display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:64px"><span><span style="font-weight:700;font-size:15px">Study from a textbook</span><br><span class="sub" style="font-size:13px">Pick a textbook, a chapter and a topic</span></span><span aria-hidden="true">&rsaquo;</span></button>';
+}
+async function tbOpen() {
+  var r = await sb.from('textbooks').select('id,title,author,edition').eq('course_id', cur.id).order('title');
+  tb.books = r.data || []; tb.level = 'books'; view = 'tb'; msg = ''; render(); window.scrollTo(0, 0);
+}
+async function tbBook(id) {
+  tb.book = tb.books.filter(function (x) { return x.id === id; })[0];
+  var r = await sb.from('textbook_chapters').select('id,chapter_no,title,page_start,page_end').eq('textbook_id', id).order('chapter_no');
+  tb.chapters = r.data || []; tb.level = 'chapters'; render(); window.scrollTo(0, 0);
+}
+async function tbLoadTopics() {
+  if (!tb.chapter) return;
+  var r = await sb.from('textbook_topics').select('id,title,ord').eq('chapter_id', tb.chapter.id).order('ord');
+  tb.topics = r.data || []; tb.lessons = {};
+  if (tb.topics.length) {
+    var l = await sb.from('lessons').select('id,title,status,material_id,created_at').in('material_id', tb.topics.map(function (t) { return 'tbt:' + t.id; }));
+    (l.data || []).forEach(function (x) { tb.lessons[x.material_id] = x; });
+    var ids = (l.data || []).map(function (x) { return x.id; });
+    if (ids.length) { var pg = await sb.from('lesson_progress').select('lesson_id,chunk_ord').eq('user_id', U.id).in('lesson_id', ids); (pg.data || []).forEach(function (x) { ls.prog[x.lesson_id] = x.chunk_ord; }); }
+    ls.list = ls.list.filter(function (x) { return ids.indexOf(x.id) < 0; }).concat(l.data || []);
+  }
+}
+async function tbChapter(id) {
+  tb.chapter = tb.chapters.filter(function (x) { return x.id === id; })[0]; tb.level = 'topics';
+  await tbLoadTopics(); render(); window.scrollTo(0, 0);
+}
+async function tbCall(body) {
+  var r = await sb.functions.invoke('textbook-builder', {body: body});
+  if (r.error) { var m = ''; try { m = (await r.error.context.json()).error; } catch (e) {} throw new Error(m || 'The textbook builder did not answer. Check that textbook-builder is deployed.'); }
+  if (r.data && r.data.error) throw new Error(r.data.error);
+  return r.data || {};
+}
+async function tbPlan() {
+  if (tb.busy) return; tb.busy = Date.now(); tb.line = 'Reading the chapter'; say('', true); render();
+  try {
+    var part = 0;
+    for (var g = 0; g < 30; g++) {
+      var p = await tbCall({step: 'plan', chapter_id: tb.chapter.id, part: part});
+      tb.line = 'Planning topics (' + Math.min(part + 1, p.total || 1) + ' of ' + (p.total || 1) + ')'; render();
+      if (p.done) break; part = p.next;
+    }
+    say('Topics planned.', true);
+  } catch (e) { say((e && e.message) || 'Planning stopped. Tap Plan topics to try again.'); }
+  tb.busy = 0; await tbLoadTopics(); render();
+}
+async function tbBuild(ids) {
+  if (tb.busy || !ids.length) return; tb.busy = Date.now(); say('', true);
+  var todo = ids.slice(), n = 0, total = ids.length, bad = 0, lastErr = '';
+  var worker = async function (lane) {
+    while (todo.length && bad < 3) {
+      var tid = todo.shift(); n++; tb.line = 'Building topic ' + n + ' of ' + total; render();
+      try {
+        var b = await tbCall({step: 'build', topic_id: tid, lane: lane}), rem = 1, k = 0;
+        await tbLoadTopics(); render();
+        while (rem > 0 && k < 8) { var q = await tbCall({step: 'questions', lesson_id: b.lesson_id, lane: lane}); rem = q.remaining; k++; }
+      } catch (e) { bad++; lastErr = (e && e.message) || 'Unknown error'; }
+    }
+  };
+  await Promise.all([worker('A'), worker('B')]);
+  tb.busy = 0; await tbLoadTopics();
+  say(bad ? 'Some topics did not finish: ' + lastErr + ' Tap Build again to continue.' : 'Topics are ready.', !bad); render();
+}
+V.tb = function () {
+  var back = function (t, sub) { return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tbBack" aria-label="Back">&lsaquo;</button><div style="min-width:0"><div class="sub" style="font-size:13px">' + sub + '</div><h1>' + esc(t) + '</h1></div></div>'; };
+  if (tb.level === 'books') {
+    return back('Textbooks', esc(cur.name)) + (tb.books.map(function (b) { return '<button class="tap" data-a="tbBook" data-v="' + esc(b.id) + '" style="text-align:left;min-height:60px"><div style="font-weight:700;font-size:15px">' + esc(b.title) + '</div><div class="sub" style="font-size:13px">' + esc([b.author, b.edition].filter(Boolean).join(' \u00b7 ')) + '</div></button>'; }).join('') || '<div class="card sub">No textbooks have been added for this course yet.</div>');
+  }
+  if (tb.level === 'chapters') {
+    return back(tb.book.title, 'Choose a chapter') + (tb.chapters.map(function (c) { return '<button class="tap" data-a="tbChapter" data-v="' + esc(c.id) + '" style="text-align:left;min-height:60px"><div style="font-weight:700;font-size:15px">' + c.chapter_no + '. ' + esc(c.title) + '</div>' + (c.page_start ? '<div class="sub" style="font-size:13px">Pages ' + c.page_start + (c.page_end ? '\u2013' + c.page_end : '') + '</div>' : '') + '</button>'; }).join('') || '<div class="card sub">No chapters yet.</div>');
+  }
+  var rows = tb.topics.map(function (t) {
+    var l = tb.lessons['tbt:' + t.id], pc = l ? ls.prog[l.id] : undefined, ready = l && l.status === 'ready';
+    var st = !l ? 'Not built' : l.status === 'failed' ? 'Failed' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
+    var main = ready ? '<button class="tap" data-a="tbLesson" data-v="' + esc(l.id) + '" style="flex:1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px;text-align:left"><span style="font-weight:700;font-size:15px">' + esc(t.title) + '</span><span class="sub" style="font-size:13px">' + st + '</span></button>'
+      : '<div class="card" style="flex:1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px"><span style="font-weight:700;font-size:15px">' + esc(t.title) + '</span><span class="sub" style="font-size:13px">' + st + '</span></div>';
+    return '<div style="display:flex;gap:8px;align-items:stretch">' + main + (isAdmin && !ready && !tb.busy ? '<button class="ghost" data-a="tbBuildOne" data-v="' + esc(t.id) + '" style="padding:0 14px">Build</button>' : '') + '</div>';
+  }).join('');
+  var bar = tb.busy ? '<div class="card"><h2>Working</h2><div class="sub" style="margin:6px 0 10px;font-size:14px">' + esc(tb.line) + '</div><div class="bar"><b style="width:40%"></b></div><div class="sub" style="margin-top:8px;font-size:12.5px">Keep the app open until this finishes.</div></div>' : '';
+  var admin = isAdmin && !tb.busy ? (tb.topics.length ? '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><button class="btn" data-a="tbBuildAll">Build all missing</button><button class="ghost" data-a="tbPlan">Plan again</button></div>' : '<button class="btn" data-a="tbPlan">Plan topics</button>') : '';
+  return back(tb.chapter.title, 'Chapter ' + tb.chapter.chapter_no + ' \u00b7 ' + esc(tb.book.title)) + bar + admin + (rows || '<div class="card sub">' + (isAdmin ? 'No topics yet. Tap Plan topics.' : 'This chapter is not ready yet.') + '</div>');
+};
 async function runBuild(fileId) {
   if (building || !cur) return;
   var cid = cur.id, fails = 0, lastErr = '';
@@ -351,7 +436,7 @@ async function pollLessons() {
   if (ls.list.some(busy2) || (building && Date.now() - building < 180000)) pollLessons(); else { pollN = 0; render(); }
 }
 async function loadLessons(courseId) {
-  var r = await sb.from('lessons').select('id,title,status,created_at').eq('course_id', courseId).order('created_at');
+  var r = await sb.from('lessons').select('id,title,status,material_id,created_at').eq('course_id', courseId).order('created_at');
   ls.list = r.error ? [] : (r.data || []); ls.prog = {};
   if (ls.list.length) { var pg = await sb.from('lesson_progress').select('lesson_id,chunk_ord').eq('user_id', U.id).in('lesson_id', ls.list.map(function (x) { return x.id; })); (pg.data || []).forEach(function (x) { ls.prog[x.lesson_id] = x.chunk_ord; }); }
 }
@@ -363,15 +448,76 @@ async function openLesson(id) {
   var p = await sb.from('lesson_progress').select('chunk_ord').eq('user_id', U.id).eq('lesson_id', id).maybeSingle();
   ls.qs = {}; (q.data || []).forEach(function (x) { (ls.qs[x.chunk_id] = ls.qs[x.chunk_id] || []).push(x); });
   ls.lesson = L; ls.chunks = a.data; ls.i = Math.min(p.data ? p.data.chunk_ord : 0, a.data.length - 1);
-  ls.phase = 'read'; ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false; ls.right = 0; ls.wrong = 0; ls.saved = 0;
+  ls.phase = 'read'; ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false; ls.right = 0; ls.wrong = 0; ls.saved = 0; ls.bl = {text: '', res: null, busy: false}; ls.fy = {text: '', res: null, busy: false};
   view = 'lesson'; msg = ''; render(); window.scrollTo(0, 0); speakChunk();
 }
+var BL_SYS = 'You help a medical student check what they remember. You get the lesson text and what the student wrote from memory. Compare them. Use only the lesson text and never add facts. Return JSON only: {"remembered":[],"missed":[],"wrong":[],"note":""}. Each item is a short phrase in simple English. List at most 6 missed items, most important first. "wrong" means things the student wrote that contradict the lesson. "note" is one kind sentence.';
+var FY_SYS = 'A medical student tried to explain a topic to a first-year student in simple words. Judge the explanation only against the lesson text. Return JSON only: {"clear":[],"unclear":[],"tip":""}. "clear" lists parts explained well. "unclear" lists parts that are vague, skip a step, are wrong, or use jargon without explaining it. Each item is a short phrase. "tip" is one sentence on what to fix first.';
+var promptCache = {};
+async function getPrompt(key, fallback) {
+  if (promptCache[key]) return promptCache[key];
+  try { var r = await sb.from('prompts').select('text').eq('key', key).eq('active', true).order('version', {ascending: false}).limit(1); if (r.data && r.data[0] && r.data[0].text) { promptCache[key] = r.data[0].text; return promptCache[key]; } } catch (_) {}
+  return fallback;
+}
+async function aiJSON(system, user) {
+  var r = await sb.functions.invoke('ai-router', {body: {task: 'review', system: system, messages: [{role: 'user', content: user}], max_tokens: 900}});
+  if (r.error) throw new Error('The AI is busy. Try again in a moment.');
+  var t = String((r.data && r.data.text) || '').replace(/```json|```/g, '');
+  try { return JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)); } catch (_) { throw new Error('The AI gave an unreadable answer. Try again.'); }
+}
+function rcList(title, arr, color) {
+  if (!arr || !arr.length) return '';
+  return '<div style="margin-top:12px"><div class="lbl" style="color:' + color + '">' + title + '</div>' + arr.map(function (x) { return '<div style="font-size:15px;line-height:1.5;margin-top:6px">\u2022 ' + esc(String(x)) + '</div>'; }).join('') + '</div>';
+}
+function lsRecall() {
+  var b = ls.phase === 'blurt', st = b ? ls.bl : ls.fy, r = st.res;
+  var intro = b ? 'Blurting: write everything you remember about this topic. Do not look back at the lesson.' : 'Feynman: explain this topic to a first-year student, in simple words, as if you were teaching them.';
+  var out = '<div class="card"><div class="lbl">' + (b ? 'Step 1 of 2' : 'Step 2 of 2') + '</div><h2 style="font-size:20px;margin-top:6px">' + (b ? 'What do you remember?' : 'Teach it simply') + '</h2><div class="sub" style="margin-top:6px;font-size:14px;line-height:1.5">' + intro + '</div></div>';
+  if (!r) return out + '<textarea class="in" id="rc_in" rows="8" placeholder="' + (b ? 'Write what you remember' : 'Explain it in your own words') + '"' + (st.busy ? ' disabled' : '') + '>' + esc(st.text) + '</textarea><button class="btn" data-a="rcCheck"' + (st.busy ? ' disabled' : '') + '>' + (st.busy ? 'Checking\u2026' : (b ? 'Check what I remember' : 'Check my explanation')) + '</button><button class="ghost" data-a="rcNext">Skip</button>';
+  var body = b ? rcList('You remembered', r.remembered, 'var(--okc)') + rcList('You missed', r.missed, 'var(--err)') + rcList('Not quite right', r.wrong, 'var(--err)') + (r.note ? '<div class="sub" style="margin-top:12px;font-size:14px">' + esc(r.note) + '</div>' : '')
+    : rcList('Clear', r.clear, 'var(--okc)') + rcList('Not clear yet', r.unclear, 'var(--err)') + (r.tip ? '<div class="sub" style="margin-top:12px;font-size:14px">' + esc(r.tip) + '</div>' : '');
+  return out + '<div class="card">' + (body || '<div class="sub">Nothing to show.</div>') + '</div><button class="btn" data-a="rcNext">' + (b ? 'Next: Feynman' : 'See summary') + '</button>';
+}
+var srcCache = {};
+async function lsSources() {
+  var L = ls.lesson, key = L.id; if (srcCache[key]) return srcCache[key];
+  var lesson = ls.chunks.map(function (c) { return c.title + '\n' + c.body; }).join('\n\n').slice(0, 5000), lect = '', tb = '';
+  var words = {}; (ls.chunks.map(function (c) { return c.title + ' ' + c.body; }).join(' ').toLowerCase().match(/[a-z]{5,}/g) || []).forEach(function (w) { words[w] = 1; });
+  try {
+    if (L.material_id) {
+      var f = await sb.from('course_files').select('content').eq('id', L.material_id).maybeSingle();
+      var parts = String((f.data && f.data.content) || '').match(/[\s\S]{1,1500}(?:\n\n|$)/g) || [];
+      lect = parts.map(function (t) { var n = 0; (t.toLowerCase().match(/[a-z]{5,}/g) || []).forEach(function (w) { if (words[w]) n++; }); return {t: t, n: n}; }).sort(function (a, b) { return b.n - a.n; }).slice(0, 2).map(function (x) { return x.t.trim(); }).join('\n\n').slice(0, 3500);
+    }
+  } catch (_) {}
+  try {
+    var rg = await sb.from('region_courses').select('region').eq('course_id', cur.id);
+    var regs = (rg.data || []).map(function (x) { return x.region; });
+    if (regs.length) {
+      var ch = await sb.from('textbook_chapters').select('id').in('region', regs), ids = (ch.data || []).map(function (x) { return x.id; });
+      var qy = String(L.title).split(/\s+/).filter(function (w) { return w.length > 3; }).join(' or ');
+      if (ids.length && qy) { var tc = await sb.from('textbook_chunks').select('heading,content').in('chapter_id', ids).textSearch('tsv', qy, {type: 'websearch'}).limit(3); tb = (tc.data || []).map(function (x) { return (x.heading || '') + ': ' + String(x.content).slice(0, 1000); }).join('\n\n'); }
+    }
+  } catch (_) {}
+  return (srcCache[key] = {lesson: lesson, lect: lect, tb: tb});
+}
+async function rcCheck() {
+  var b = ls.phase === 'blurt', st = b ? ls.bl : ls.fy; st.text = ($('rc_in') || {}).value || st.text;
+  if (st.text.trim().length < 20) { say('Write a little more first.'); render(); return; }
+  st.busy = true; msg = ''; render();
+  try {
+    var sr = await lsSources();
+    st.res = await aiJSON(await getPrompt(b ? 'blurting_compare' : 'feynman_review', b ? BL_SYS : FY_SYS), 'LESSON TEXT:\n' + sr.lesson + '\n\nLECTURER NOTE:\n' + (sr.lect || '(not available)') + '\n\nTEXTBOOK PASSAGES:\n' + (sr.tb || '(none)') + '\n\n' + (b ? 'STUDENT WROTE FROM MEMORY:\n' : "STUDENT'S EXPLANATION:\n") + st.text);
+  } catch (e) { say((e && e.message) || 'Could not check this.'); }
+  st.busy = false; render(); window.scrollTo(0, 0);
+}
+function rcNext() { if (ls.phase === 'blurt') ls.phase = 'feynman'; else ls.phase = 'done'; msg = ''; render(); window.scrollTo(0, 0); }
 function lsQ() { var c = ls.chunks[ls.i]; return c ? (ls.qs[c.id] || [])[ls.qi] : null; }
 function lsGoQuiz() { ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false; if (lsQ()) ls.phase = 'quiz'; else { lsAdvance(); return; } render(); window.scrollTo(0, 0); }
 async function lsAdvance() {
   ls.i++; ls.qi = 0; ls.picked = -1; ls.typed = ''; ls.shown = false;
   await sb.from('lesson_progress').upsert({user_id: U.id, lesson_id: ls.lesson.id, chunk_ord: Math.min(ls.i, ls.chunks.length - 1), updated_at: new Date().toISOString()}, {onConflict: 'user_id,lesson_id'});
-  if (ls.i >= ls.chunks.length) { ls.phase = 'done'; stopVoice(); await sb.from('lesson_progress').upsert({user_id: U.id, lesson_id: ls.lesson.id, chunk_ord: 0, updated_at: new Date().toISOString()}, {onConflict: 'user_id,lesson_id'}); }
+  if (ls.i >= ls.chunks.length) { ls.phase = 'blurt'; stopVoice(); await sb.from('lesson_progress').upsert({user_id: U.id, lesson_id: ls.lesson.id, chunk_ord: 0, updated_at: new Date().toISOString()}, {onConflict: 'user_id,lesson_id'}); }
   else { ls.phase = 'read'; speakChunk(); }
   render(); window.scrollTo(0, 0);
 }
@@ -406,8 +552,10 @@ V.lesson = function () {
   var L = ls.lesson, n = ls.chunks.length, c = ls.chunks[ls.i], done = ls.phase === 'done';
   var pct = Math.round((done ? n : ls.i) / n * 100);
   var head = '<div class="top" style="justify-content:flex-start;gap:12px;padding:4px"><button class="back" data-a="lsquit" aria-label="Leave lesson">&lsaquo;</button><div style="flex:1;min-width:0"><div class="sub" style="font-size:13px">' + esc(L.title) + '</div><div class="bar" style="margin-top:6px"><b style="width:' + pct + '%"></b></div></div></div>' + banner();
+  if (ls.phase === 'blurt' || ls.phase === 'feynman') return head + lsRecall();
   if (done) {
     return head + '<div class="card"><h2>Lesson complete</h2><div class="sub" style="margin-top:6px;font-size:14px;line-height:1.5">' + plural(ls.right, 'answer') + ' right and ' + ls.wrong + ' to review.' + (ls.saved ? ' ' + plural(ls.saved, 'flashcard') + ' saved. ' + (ls.saved === 1 ? 'It returns' : 'They return') + ' tomorrow.' : '') + '</div></div>'
+      + '<div class="card"><div class="lbl">What you covered</div>' + ls.chunks.map(function (c) { return '<div style="font-size:15px;line-height:1.5;margin-top:6px">\u2022 ' + esc(c.title) + '</div>'; }).join('') + (ls.bl.res ? '<div class="sub" style="margin-top:12px;font-size:14px">Blurting: ' + (ls.bl.res.remembered || []).length + ' remembered, ' + (ls.bl.res.missed || []).length + ' missed.</div>' : '') + (ls.fy.res ? '<div class="sub" style="margin-top:4px;font-size:14px">Feynman: ' + (ls.fy.res.clear || []).length + ' clear, ' + (ls.fy.res.unclear || []).length + ' to improve.</div>' : '') + '</div>'
       + '<button class="btn" data-a="lsquit">Back to course</button>';
   }
   if (ls.phase === 'read') {
@@ -1110,7 +1258,7 @@ V.courses = function () {
 };
 V.course = function () {
   var list = mats.map(function (m) { return '<div class="row"><div style="flex:1"><div style="font-size:14.5px;font-weight:600">' + esc(m.title) + '</div><div class="sub">' + esc(new Date(m.created_at).toLocaleDateString()) + '</div></div><button class="link danger" data-a="delMat" data-v="' + esc(m.id) + '">Delete</button></div>'; }).join('');
-  return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tab" data-v="courses" aria-label="Back">&lsaquo;</button><div><div class="sub" style="font-size:13px">Course</div><h1>' + esc(cur.name) + '</h1></div></div>' + banner() + buildCard() + lessonCard()
+  return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tab" data-v="courses" aria-label="Back">&lsaquo;</button><div><div class="sub" style="font-size:13px">Course</div><h1>' + esc(cur.name) + '</h1></div></div>' + banner() + buildCard() + lessonCard() + tbCard()
     + '<div class="card"><h2>Course files</h2><div class="sub" style="margin:4px 0 10px">Check here first. If your file is listed, you do not need to upload it.</div>' + (cfiles.map(function (f) { return '<div class="row"><div style="flex:1"><div style="font-size:14.5px;font-weight:600">' + esc(f.title) + '</div><div class="sub">Shared \u00b7 ' + esc(new Date(f.created_at).toLocaleDateString()) + '</div></div>' + (isAdmin ? '<button class="link" data-a="buildLesson" data-v="' + esc(f.id) + '">Build lessons</button>' : '') + '</div>'; }).join('') || '<div class="sub" style="padding:6px 0">No shared files yet.</div>') + '</div>'
     + (list ? '<div class="card"><h2>Your notes</h2>' + list + '</div>' : '')
     + '<div class="card" style="display:flex;flex-direction:column;gap:12px"><h2>Add material</h2><label class="fld">Title<input class="in" id="m_title" placeholder="e.g. Week 3 lecture"></label><label class="fld">Upload a file (PDF, Word, PowerPoint or text)<input class="in" type="file" accept=".pdf,.docx,.pptx,.txt,.md" data-f="matfile" style="padding:12px 14px;height:auto"></label><div class="sub" id="m_status" style="font-size:13px">Or paste the notes below.</div><label class="fld">Notes text<textarea class="in" id="m_body" rows="6" placeholder="Paste the notes here"></textarea></label><button class="btn" data-a="addMat">Save and share</button></div>';
@@ -1405,12 +1553,12 @@ V.admin = function () {
     + '<button class="btn" data-a="addCourse">Add course to ticked departments</button></div>'
     + '<div class="card full"><h2>What is set up</h2><div class="sub" style="margin-top:4px">Tap a name to open or close it. Edit renames, Delete removes.</div>' + (tree || '<div class="sub" style="margin-top:6px">Nothing yet. Start with step 1.</div>') + '</div>';
 };
-var TITLES = {auth: 'Log in', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', lesson: 'Lesson', plan: 'Plan', me: 'Me', admin: 'Admin', onboard: 'Set up your courses'};
-var TITLES = {auth: 'Log in', reset: 'New password', setup: 'Setup', onboard: 'Choose your school', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', lesson: 'Lesson', plan: 'Plan', me: 'Me', admin: 'Admin'};
+var TITLES = {tb: 'Textbook', auth: 'Log in', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', lesson: 'Lesson', plan: 'Plan', me: 'Me', admin: 'Admin', onboard: 'Set up your courses'};
+var TITLES = {tb: 'Textbook', auth: 'Log in', reset: 'New password', setup: 'Setup', onboard: 'Choose your school', home: 'Home', courses: 'Courses', course: 'Course', practice: 'Practice', run: 'Practice', results: 'Results', lesson: 'Lesson', plan: 'Plan', me: 'Me', admin: 'Admin'};
 function render() {
   document.title = (TITLES[view] || 'Study') + ' | Spoudaz\u014d';
   document.title = (TITLES[view] ? TITLES[view] + ' \u00b7 ' : '') + 'Spoudaz\u014d';
-  var authed = !!U && ['home', 'courses', 'course', 'practice', 'run', 'results', 'lesson', 'start', 'plan', 'me', 'admin'].indexOf(view) > -1;
+  var authed = !!U && ['home', 'courses', 'course', 'practice', 'run', 'results', 'lesson', 'start', 'tb', 'plan', 'me', 'admin'].indexOf(view) > -1;
   $('app').className = 'wrap' + (!authed ? ' solo' : (view === 'run' || view === 'results' || view === 'lesson') ? ' narrow' : '');
   $('app').innerHTML = V[view]();
   $('nav').hidden = !authed || view === 'run' || view === 'lesson'; if (authed && view !== 'run' && view !== 'lesson') $('nav').innerHTML = nav();
@@ -1436,10 +1584,10 @@ document.addEventListener('click', async function (e) {
   else if (a === 'logout') { await sb.auth.signOut(); }
   else if (a === 'theme') setTheme(v);
   else if (a === 'course') await openCourse(v);
-  else if (a === 'lesson') { sp.id = v; view = 'start'; msg = ''; render(); window.scrollTo(0, 0); }
+  else if (a === 'lesson' || a === 'tbLesson') { sp.from = a === 'tbLesson' ? 'tb' : ''; sp.id = v; view = 'start'; msg = ''; render(); window.scrollTo(0, 0); }
   else if (a === 'buildLesson') { runBuild(v); }
   else if (a === 'sp') { var kv = v.split(':'); sp[kv[0]] = kv[1]; saveSp(); render(); }
-  else if (a === 'spback') { view = 'course'; render(); }
+  else if (a === 'spback') { view = sp.from === 'tb' ? 'tb' : 'course'; render(); }
   else if (a === 'spgo') { ls.voice = sp.mode !== 'read'; await openLesson(sp.id); if (view === 'lesson' && ls.voice) speakChunk(); }
   else if (a === 'lsvoice') { ls.voice = !ls.voice; if (ls.voice) speakChunk(); else stopVoice(); render(); }
   else if (a === 'lsnext') { stopVoice(); lsGoQuiz(); }
@@ -1447,7 +1595,16 @@ document.addEventListener('click', async function (e) {
   else if (a === 'lsshow') { ls.typed = ($('ls_in') || {}).value || ''; ls.shown = true; render(); }
   else if (a === 'lsrate') await lsRate(v);
   else if (a === 'lscont') await lsCont();
-  else if (a === 'lsquit') { stopVoice(); await openCourse(cur.id); }
+  else if (a === 'tbOpen') await tbOpen();
+  else if (a === 'tbBook') await tbBook(v);
+  else if (a === 'tbChapter') await tbChapter(v);
+  else if (a === 'tbPlan') await tbPlan();
+  else if (a === 'tbBuildOne') await tbBuild([v]);
+  else if (a === 'tbBuildAll') await tbBuild(tb.topics.filter(function (t) { var l = tb.lessons['tbt:' + t.id]; return !l || l.status !== 'ready'; }).map(function (t) { return t.id; }));
+  else if (a === 'tbBack') { if (tb.level === 'topics') { tb.level = 'chapters'; render(); } else if (tb.level === 'chapters') { tb.level = 'books'; render(); } else await openCourse(cur.id); window.scrollTo(0, 0); }
+  else if (a === 'rcCheck') await rcCheck();
+  else if (a === 'rcNext') { var rci = $('rc_in'); if (rci) (ls.phase === 'blurt' ? ls.bl : ls.fy).text = rci.value; rcNext(); }
+  else if (a === 'lsquit') { stopVoice(); if (sp.from === 'tb') { view = 'tb'; await tbLoadTopics(); render(); window.scrollTo(0, 0); } else await openCourse(cur.id); }
   else if (a === 'addMat') await addMat();
   else if (a === 'delMat') { if (window.confirm('Delete these notes?')) { await sb.from('lecturer_materials').delete().eq('id', v); await openCourse(cur.id); } }
   else if (a === 'tab') {

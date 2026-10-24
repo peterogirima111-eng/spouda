@@ -310,17 +310,25 @@ async function callBuilder(body) {
   return r.data || {};
 }
 // ---- Study from a textbook: textbook -> chapter -> topic ----
-var tb = {level: 'books', books: [], book: null, chapters: [], chapter: null, topics: [], lessons: {}, line: '', busy: 0};
+var tb = {level: 'books', regions: [], books: [], book: null, chapters: [], chapter: null, topics: [], lessons: {}, line: '', busy: 0};
 function tbCard() {
   return '<button class="tap" data-a="tbOpen" style="display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:64px"><span><span style="font-weight:700;font-size:15px">Study from a textbook</span><br><span class="sub" style="font-size:13px">Pick a textbook, a chapter and a topic</span></span><span aria-hidden="true">&rsaquo;</span></button>';
 }
 async function tbOpen() {
-  var r = await sb.from('textbooks').select('id,title,author,edition').eq('course_id', cur.id).order('title');
-  tb.books = r.data || []; tb.level = 'books'; view = 'tb'; msg = ''; render(); window.scrollTo(0, 0);
+  var rc = await sb.from('region_courses').select('region').eq('course_id', cur.id), seen = {};
+  tb.regions = (rc.data || []).map(function (x) { return x.region; }).filter(function (x) { if (!x || seen[x]) return false; seen[x] = 1; return true; });
+  tb.books = [];
+  if (tb.regions.length) {
+    var ch = await sb.from('textbook_chapters').select('textbook_id').in('region', tb.regions), s2 = {};
+    var ids = (ch.data || []).map(function (x) { return x.textbook_id; }).filter(function (x) { if (!x || s2[x]) return false; s2[x] = 1; return true; });
+    if (ids.length) { var r = await sb.from('textbooks').select('id,title,author,edition').in('id', ids).order('title'); tb.books = r.data || []; }
+  }
+  tb.level = 'books'; view = 'tb'; msg = ''; render(); window.scrollTo(0, 0);
 }
 async function tbBook(id) {
   tb.book = tb.books.filter(function (x) { return x.id === id; })[0];
-  var r = await sb.from('textbook_chapters').select('id,chapter_no,title,page_start,page_end').eq('textbook_id', id).order('chapter_no');
+  var q = sb.from('textbook_chapters').select('id,chapter_no,title,page_start,page_end').eq('textbook_id', id); if (tb.regions.length) q = q.in('region', tb.regions);
+  var r = await q.order('chapter_no');
   tb.chapters = r.data || []; tb.level = 'chapters'; render(); window.scrollTo(0, 0);
 }
 async function tbLoadTopics() {
@@ -338,6 +346,7 @@ async function tbLoadTopics() {
 async function tbChapter(id) {
   tb.chapter = tb.chapters.filter(function (x) { return x.id === id; })[0]; tb.level = 'topics';
   await tbLoadTopics(); render(); window.scrollTo(0, 0);
+  if (!tb.topics.length) await tbPlan(true);
 }
 async function tbCall(body) {
   var r = await sb.functions.invoke('textbook-builder', {body: body});
@@ -345,50 +354,62 @@ async function tbCall(body) {
   if (r.data && r.data.error) throw new Error(r.data.error);
   return r.data || {};
 }
-async function tbPlan() {
+async function tbPlan(auto) {
   if (tb.busy) return; tb.busy = Date.now(); tb.line = 'Reading the chapter'; say('', true); render();
   try {
     var part = 0;
     for (var g = 0; g < 30; g++) {
-      var p = await tbCall({step: 'plan', chapter_id: tb.chapter.id, part: part});
+      var p = await tbCall({step: 'plan', chapter_id: tb.chapter.id, part: part, auto: !!auto, again: !auto && tb.topics.length > 0});
       tb.line = 'Planning topics (' + Math.min(part + 1, p.total || 1) + ' of ' + (p.total || 1) + ')'; render();
       if (p.done) break; part = p.next;
     }
-    say('Topics planned.', true);
-  } catch (e) { say((e && e.message) || 'Planning stopped. Tap Plan topics to try again.'); }
+    if (!auto) say('Topics planned.', true);
+  } catch (e) { if (!auto) say((e && e.message) || 'Planning stopped. Tap Plan topics to try again.'); }
   tb.busy = 0; await tbLoadTopics(); render();
 }
 async function tbBuild(ids) {
   if (tb.busy || !ids.length) return; tb.busy = Date.now(); say('', true);
-  var todo = ids.slice(), n = 0, total = ids.length, bad = 0, lastErr = '';
+  var todo = ids.slice(), n = 0, total = ids.length, bad = 0, lastErr = '', single = ids.length === 1 ? ids[0] : '';
+  var L = ['A', 'B', 'C'], r0 = Math.floor(Math.random() * 3), lanes = [L[r0], L[(r0 + 1) % 3], L[(r0 + 2) % 3]];
   var worker = async function (lane) {
     while (todo.length && bad < 3) {
-      var tid = todo.shift(); n++; tb.line = 'Building topic ' + n + ' of ' + total; render();
+      var tid = todo.shift(); n++; tb.line = total > 1 ? 'Building topic ' + n + ' of ' + total : 'Preparing this topic. It takes about a minute'; render();
       try {
-        var b = await tbCall({step: 'build', topic_id: tid, lane: lane}), rem = 1, k = 0;
-        await tbLoadTopics(); render();
-        while (rem > 0 && k < 8) { var q = await tbCall({step: 'questions', lesson_id: b.lesson_id, lane: lane}); rem = q.remaining; k++; }
+        var b = await tbCall({step: 'build', topic_id: tid, lane: lane, course_id: cur.id});
+        if (b.busy) { // a classmate is already preparing this topic: wait for them
+          tb.line = 'A classmate is preparing this topic. It will be ready soon'; render();
+          for (var w = 0; w < 30; w++) {
+            await new Promise(function (r) { setTimeout(r, 8000); }); await tbLoadTopics();
+            var lz = tb.lessons['tbt:' + tid];
+            if (!lz || lz.status === 'ready' || lz.status === 'failed') break;
+          }
+          continue;
+        }
+        bad = 0; await tbLoadTopics(); render();
+        try { var rem = 1, k = 0; while (rem > 0 && k < 8) { var q = await tbCall({step: 'questions', lesson_id: b.lesson_id, lane: lane}); rem = q.remaining; k++; } } catch (e2) { /* the lesson is ready; questions can be completed later */ }
       } catch (e) { bad++; lastErr = (e && e.message) || 'Unknown error'; }
     }
   };
-  await Promise.all([worker('A'), worker('B')]);
+  await Promise.all(lanes.concat(lanes).slice(0, Math.min(6, ids.length)).map(function (l) { return worker(l); }));
   tb.busy = 0; await tbLoadTopics();
-  say(bad ? 'Some topics did not finish: ' + lastErr + ' Tap Build again to continue.' : 'Topics are ready.', !bad); render();
+  var lz2 = single ? tb.lessons['tbt:' + single] : null;
+  if (lz2 && lz2.status === 'ready' && !bad && view === 'tb') { sp.from = 'tb'; sp.id = lz2.id; view = 'start'; msg = ''; render(); window.scrollTo(0, 0); return; }
+  say(bad ? 'This topic did not finish: ' + lastErr + ' Tap Prepare to try again.' : 'Topics are ready.', !bad); render();
 }
 V.tb = function () {
   var back = function (t, sub) { return '<div style="display:flex;align-items:center;gap:12px;padding:4px"><button class="back" data-a="tbBack" aria-label="Back">&lsaquo;</button><div style="min-width:0"><div class="sub" style="font-size:13px">' + sub + '</div><h1>' + esc(t) + '</h1></div></div>'; };
   if (tb.level === 'books') {
-    return back('Textbooks', esc(cur.name)) + (tb.books.map(function (b) { return '<button class="tap" data-a="tbBook" data-v="' + esc(b.id) + '" style="text-align:left;min-height:60px"><div style="font-weight:700;font-size:15px">' + esc(b.title) + '</div><div class="sub" style="font-size:13px">' + esc([b.author, b.edition].filter(Boolean).join(' \u00b7 ')) + '</div></button>'; }).join('') || '<div class="card sub">No textbooks have been added for this course yet.</div>');
+    return back('Textbooks', esc(cur.name)) + (tb.books.map(function (b) { return '<button class="tap" data-a="tbBook" data-v="' + esc(b.id) + '" style="text-align:left;min-height:60px"><div style="font-weight:700;font-size:15px">' + esc(b.title) + '</div><div class="sub" style="font-size:13px">' + esc([b.author, b.edition].filter(Boolean).join(' \u00b7 ')) + '</div></button>'; }).join('') || '<div class="card sub">No textbook is linked to this course yet. The admin can link one in the Admin tab.</div>');
   }
   if (tb.level === 'chapters') {
     return back(tb.book.title, 'Choose a chapter') + (tb.chapters.map(function (c) { return '<button class="tap" data-a="tbChapter" data-v="' + esc(c.id) + '" style="text-align:left;min-height:60px"><div style="font-weight:700;font-size:15px">' + c.chapter_no + '. ' + esc(c.title) + '</div>' + (c.page_start ? '<div class="sub" style="font-size:13px">Pages ' + c.page_start + (c.page_end ? '\u2013' + c.page_end : '') + '</div>' : '') + '</button>'; }).join('') || '<div class="card sub">No chapters yet.</div>');
   }
   var rows = tb.topics.map(function (t) {
     var l = tb.lessons['tbt:' + t.id], pc = l ? ls.prog[l.id] : undefined, ready = l && l.status === 'ready';
-    var st = !l ? 'Not built' : l.status === 'failed' ? 'Failed' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
+    var st = !l ? 'Not ready yet' : l.status === 'failed' ? 'Failed' : !ready ? 'Preparing' : pc === undefined ? 'New' : pc > 0 ? 'In progress' : 'Done';
     var main = ready ? '<button class="tap" data-a="tbLesson" data-v="' + esc(l.id) + '" style="flex:1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px;text-align:left"><span style="font-weight:700;font-size:15px">' + esc(t.title) + '</span><span class="sub" style="font-size:13px">' + st + '</span></button>'
       : '<div class="card" style="flex:1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px"><span style="font-weight:700;font-size:15px">' + esc(t.title) + '</span><span class="sub" style="font-size:13px">' + st + '</span></div>';
-    return '<div style="display:flex;gap:8px;align-items:stretch">' + main + (isAdmin && !ready && !tb.busy ? '<button class="ghost" data-a="tbBuildOne" data-v="' + esc(t.id) + '" style="padding:0 14px">Build</button>' : '') + '</div>';
+    return '<div style="display:flex;gap:8px;align-items:stretch">' + main + (!ready && !tb.busy ? '<button class="btn" data-a="tbBuildOne" data-v="' + esc(t.id) + '" style="padding:0 14px;min-width:92px">Prepare</button>' : '') + '</div>';
   }).join('');
   var bar = tb.busy ? '<div class="card"><h2>Working</h2><div class="sub" style="margin:6px 0 10px;font-size:14px">' + esc(tb.line) + '</div><div class="bar"><b style="width:40%"></b></div><div class="sub" style="margin-top:8px;font-size:12.5px">Keep the app open until this finishes.</div></div>' : '';
   var admin = isAdmin && !tb.busy ? (tb.topics.length ? '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><button class="btn" data-a="tbBuildAll">Build all missing</button><button class="ghost" data-a="tbPlan">Plan again</button></div>' : '<button class="btn" data-a="tbPlan">Plan topics</button>') : '';
@@ -436,7 +457,7 @@ async function pollLessons() {
   if (ls.list.some(busy2) || (building && Date.now() - building < 180000)) pollLessons(); else { pollN = 0; render(); }
 }
 async function loadLessons(courseId) {
-  var r = await sb.from('lessons').select('id,title,status,material_id,created_at').eq('course_id', courseId).order('created_at');
+  var r = await sb.from('lessons').select('id,title,status,material_id,created_at').eq('course_id', courseId).or('material_id.is.null,material_id.not.like.tbt:*').order('created_at');
   ls.list = r.error ? [] : (r.data || []); ls.prog = {};
   if (ls.list.length) { var pg = await sb.from('lesson_progress').select('lesson_id,chunk_ord').eq('user_id', U.id).in('lesson_id', ls.list.map(function (x) { return x.id; })); (pg.data || []).forEach(function (x) { ls.prog[x.lesson_id] = x.chunk_ord; }); }
 }
@@ -959,8 +980,8 @@ function libPlan(pdfs, rows) {
     if (isNaN(no)) no = m ? parseInt(m[1], 10) : null;
     var title = libGet(o, ['title', 'chapter_title', 'chapter_name', 'heading', 'name']) || (isNaN(+o.chapter) ? o.chapter : '') || (m ? m[2] : base.replace(/\.pdf$/i, '')).replace(/_+/g, ' ').trim() || base;
     return {name: n, no: no, title: title, region: libGet(o, ['region', 'section', 'part', 'unit']) || null,
-      page_start: parseInt(libGet(o, ['page_start', 'start_page', 'start', 'from_page', 'from']), 10) || null,
-      page_end: parseInt(libGet(o, ['page_end', 'end_page', 'end', 'to_page', 'to']), 10) || null};
+      page_start: parseInt(libGet(o, ['page_start', 'pdf_start_page', 'start_page', 'start', 'from_page', 'from']), 10) || null,
+      page_end: parseInt(libGet(o, ['page_end', 'pdf_end_page', 'end_page', 'end', 'to_page', 'to']), 10) || null};
   });
   out.sort(function (a, b) { return ((a.no == null ? 9999 : a.no) - (b.no == null ? 9999 : b.no)) || a.name.localeCompare(b.name); });
   return out;
@@ -1000,6 +1021,40 @@ async function libExtract(blob, ch, chapterId, bookId, onPage) {
   }
   return {chunks: rows.length, status: total < 80 ? 'no_text' : 'done'};
 }
+async function libHeadings() {
+  var fl = $('lib_head') && $('lib_head').files;
+  if (!fl || !fl.length) { say('Choose the headings.json file first (and the manifest.csv of the same book if you have it).'); render(); return; }
+  var done = 0, miss = 0, starts = {};
+  try {
+    var all = await sb.from('textbook_chapters').select('id,storage_path');
+    if (all.error) throw all.error;
+    var byName = {};
+    (all.data || []).forEach(function (c) { var n = String(c.storage_path || '').split('/').pop().toLowerCase(); if (n) byName[n] = c.id; });
+    for (var f = 0; f < fl.length; f++) { // manifest files first: they say on which book page each chapter starts
+      if (!/\.csv$/i.test(fl[f].name)) continue;
+      var rows = parseCSV(await fl[f].text());
+      if (!rows || rows.length < 2) continue;
+      var hd = rows[0].map(libKey), ci = hd.indexOf('file'), si = Math.max(hd.indexOf('pdf_start_page'), hd.indexOf('page_start'), hd.indexOf('start_page'));
+      if (ci < 0 || si < 0) continue;
+      rows.slice(1).forEach(function (r) { var nm = libSafe(String(r[ci] || '').split('/').pop()).toLowerCase(), v = parseInt(r[si], 10); if (nm && !isNaN(v)) starts[nm] = v; });
+    }
+    for (var g = 0; g < fl.length; g++) {
+      if (!/\.json$/i.test(fl[g].name)) continue;
+      var data = JSON.parse(await fl[g].text()), keys = Object.keys(data);
+      for (var k = 0; k < keys.length; k++) {
+        var nm2 = libSafe(keys[k].split('/').pop()).toLowerCase(), id = byName[nm2];
+        if (!id) { miss++; continue; }
+        var list = (data[keys[k]] || []).filter(function (x) { return x && x.heading && x.page; }).map(function (x) { return {heading: String(x.heading), page: parseInt(x.page, 10)}; });
+        var val = starts[nm2] != null ? {start: starts[nm2], list: list} : list;
+        var up = await sb.from('textbook_chapters').update({headings: val}).eq('id', id);
+        if (up.error) throw up.error;
+        done++;
+      }
+    }
+    say(done + ' chapters now have section headings.' + (miss ? ' ' + miss + ' names did not match an uploaded chapter.' : '') + (Object.keys(starts).length ? '' : ' Tip: choose manifest.csv together with headings.json for the best page matching.'), !miss);
+  } catch (e) { fail(e); return; }
+  render();
+}
 async function libUpload() {
   if (lib.busy) return;
   var title = ($('lib_title').value || '').trim(), zf = $('lib_zip').files && $('lib_zip').files[0];
@@ -1014,6 +1069,8 @@ async function libUpload() {
     var pdfs = names.filter(function (n) { return /\.pdf$/i.test(n); }), csvName = names.filter(function (n) { return /\.csv$/i.test(n); })[0];
     if (!pdfs.length) throw new Error('No PDF files were found inside that zip.');
     var chapters = libPlan(pdfs, csvName ? parseCSV(await zip.file(csvName).async('string')) : null);
+    var hjName = names.filter(function (n) { return /headings\.json$/i.test(n); })[0], hmap = {};
+    if (hjName) { try { var hj = JSON.parse(await zip.file(hjName).async('string')); Object.keys(hj).forEach(function (k) { hmap[libSafe(k.split('/').pop()).toLowerCase()] = hj[k]; }); } catch (e) { hmap = {}; } }
     var ex = lib.books.filter(function (b) { return String(b.title).toLowerCase() === title.toLowerCase(); })[0], bookId;
     if (ex) bookId = ex.id;
     else {
@@ -1030,7 +1087,9 @@ async function libUpload() {
         var path = bookId + '/' + libSafe(ch.name.split('/').pop());
         var up = await sb.storage.from('textbooks').upload(path, blob, {upsert: true, contentType: 'application/pdf'});
         if (up.error) throw up.error;
-        var cr = await sb.from('textbook_chapters').upsert({textbook_id: bookId, chapter_no: ch.no, title: ch.title, region: ch.region, page_start: ch.page_start, page_end: ch.page_end, storage_path: path, size_bytes: blob.size, text_status: 'pending'}, {onConflict: 'textbook_id,storage_path'}).select('id').single();
+        var row = {textbook_id: bookId, chapter_no: ch.no, title: ch.title, region: ch.region, page_start: ch.page_start, page_end: ch.page_end, storage_path: path, size_bytes: blob.size, text_status: 'pending'}, hv = hmap[libSafe(ch.name.split('/').pop()).toLowerCase()];
+        if (hv && hv.length) row.headings = hv.filter(function (x) { return x && x.heading && x.page; }).map(function (x) { return {heading: String(x.heading), page: parseInt(x.page, 10)}; });
+        var cr = await sb.from('textbook_chapters').upsert(row, {onConflict: 'textbook_id,storage_path'}).select('id').single();
         if (cr.error) throw cr.error;
         var ex2 = await libExtract(blob, ch, cr.data.id, bookId, function (pg, tot) { libLog('Chapter ' + (i + 1) + ' of ' + n + ': reading page ' + pg + ' of ' + tot + '...', p0 + span * (0.3 + 0.7 * pg / tot)); });
         var st = await sb.from('textbook_chapters').update({text_status: ex2.status}).eq('id', cr.data.id);
@@ -1160,6 +1219,9 @@ function libHtml() {
     + '<label class="fld">Volume<input class="in" id="lib_volume" placeholder="Upper limb and thorax"></label>'
     + '<label class="fld">Chapter zip file<input class="in" type="file" id="lib_zip" accept=".zip,application/zip,application/x-zip-compressed" style="padding:12px 14px;height:auto"></label>'
     + '<button class="btn" data-a="libUpload"' + (run ? ' disabled' : '') + '>' + (run ? 'Working, keep this page open...' : 'Upload and process') + '</button>'
+    + '<div class="lbl" style="padding-top:6px">Add section headings (optional)</div><div class="sub">Choose the <b>headings.json</b> and the <b>manifest.csv</b> from a book\'s zip, together. Topics are then planned from the real section titles, with no AI and no re-upload of the book. You can choose several files at once.</div>'
+    + '<label class="fld"><input class="in" type="file" id="lib_head" accept=".json,.csv,application/json,text/csv" multiple style="padding:12px 14px;height:auto"></label>'
+    + '<button class="ghost" data-a="libHeadings"' + (run ? ' disabled' : '') + '>Save headings</button>'
     + '<div id="lib_wrap"' + (run || lib.log ? '' : ' hidden') + '><div class="bar"><b id="lib_bar" style="width:' + lib.pct + '%"></b></div><div class="sub" id="lib_log" style="margin-top:8px">' + esc(lib.log) + '</div></div></div>';
   var list = lib.books.map(function (b) {
     var cs = (lib.chs[b.id] || []).slice().sort(function (x, y) { return (x.chapter_no == null ? 9999 : x.chapter_no) - (y.chapter_no == null ? 9999 : y.chapter_no); });
@@ -1573,6 +1635,7 @@ document.addEventListener('click', async function (e) {
   else if (a === 'forgot') { keepEmail = ($('f_email') || {}).value || keepEmail; mode = 'forgot'; msg = ''; render(); }
   else if (a === 'savePw') await savePw();
   else if (a === 'libUpload') await libUpload();
+  else if (a === 'libHeadings') await libHeadings();
   else if (a === 'libDel') await libDel(v);
   else if (a === 'auth') await doAuth();
   else if (a === 'note') { noteI = (noteI + 1) % NOTES.length; render(); }

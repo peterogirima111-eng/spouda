@@ -438,7 +438,7 @@ V.lesson = function () {
 function loadScript(src) { return new Promise(function (ok, no) { var t = document.createElement('script'); t.src = src; t.onload = ok; t.onerror = function () { no(new Error('Could not load the file reader. Check your internet or paste the text instead.')); }; document.head.appendChild(t); }); }
 async function readNotesFile(file) {
   var st = $('m_status'), say2 = function (t) { if (st) st.textContent = t; };
-  var name = file.name.toLowerCase(), text = '';
+  var name = file.name.toLowerCase(), text = ''; scanNote = '';
   if (!file.name) { say2('Could not read that file. Paste the text instead.'); return; }
   if (file.size > 15 * 1024 * 1024) { say2('That file is too big. Use one under 15 MB or paste the text.'); return; }
   say2('Reading ' + file.name + '...');
@@ -454,7 +454,7 @@ async function readNotesFile(file) {
       var pdf = await window.pdfjsLib.getDocument({data: await file.arrayBuffer()}).promise, parts = [];
       var precs = [], pneed = [];
       for (var i = 1; i <= pdf.numPages; i++) {
-        var pg = await pdf.getPage(i), tc = await pg.getTextContent(), prec = {t: tc.items.map(function (x) { return x.str; }).join(' ').trim()};
+        var pg = await pdf.getPage(i), tc = await pg.getTextContent(), prec = {n: i, t: tc.items.map(function (x) { return x.str; }).join(' ').trim()};
         precs.push(prec);
         if (prec.t.length < 40) pneed.push({rec: prec, get: pdfPagePic.bind(null, pg)});
       }
@@ -482,7 +482,7 @@ async function readNotesFile(file) {
   if (text.length > 400000) text = text.slice(0, 400000);
   if ($('m_body')) $('m_body').value = text;
   if ($('m_title') && !$('m_title').value.trim()) $('m_title').value = file.name.replace(/\.[^.]+$/, '');
-  say2('Ready: ' + text.length.toLocaleString() + ' characters from ' + file.name + '. Tap Save notes.');
+  say2('Ready: ' + text.length.toLocaleString() + ' characters from ' + file.name + '.' + scanNote + ' Tap Save and share.');
 }
 // ---- Scanner: copies the text out of slide / page pictures with the vision AI (three lanes at once) ----
 var SCAN_PROMPT = 'You copy text out of one lecture slide or page picture. Write every word you can read, in reading order, exactly as printed, one line per line of text. If there is a diagram, add one line that starts with "Diagram labels:" and list the labels you can read. Do not explain, do not add anything that is not on the picture. If there is no readable text at all, answer only: NO TEXT';
@@ -505,36 +505,45 @@ async function pdfPagePic(pg) {
   return new Promise(function (res) { cv.toBlob(res, 'image/jpeg', 0.85); });
 }
 async function toJpegUrl(blob) {
-  var bm = await createImageBitmap(blob), sc = Math.min(1, 1400 / Math.max(bm.width, bm.height)), cv = document.createElement('canvas');
+  var bm = await createImageBitmap(blob), sc = Math.min(1, 1100 / Math.max(bm.width, bm.height)), cv = document.createElement('canvas');
   cv.width = Math.round(bm.width * sc); cv.height = Math.round(bm.height * sc);
   var cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); cx.drawImage(bm, 0, 0, cv.width, cv.height);
-  return cv.toDataURL('image/jpeg', 0.8);
+  return cv.toDataURL('image/jpeg', 0.75);
 }
+var scanStats = {};
 async function scanOne(blob, lane) {
   var url = await toJpegUrl(blob);
-  var r = await sb.functions.invoke('ai-router', {body: {task: 'vision', lane: lane, system: SCAN_PROMPT, max_tokens: 1500,
+  var r = await sb.functions.invoke('ai-router', {body: {task: 'vision', lane: lane, system: SCAN_PROMPT, max_tokens: 3000,
     messages: [{role: 'user', content: [{type: 'image_url', image_url: {url: url}}, {type: 'text', text: 'Copy the text of this slide.'}]}]}});
   if (r.error) { var m = ''; try { m = (await r.error.context.json()).error; } catch (e) {} throw new Error(m || 'The scan did not answer.'); }
+  if (r.data && r.data.provider) scanStats[r.data.provider] = (scanStats[r.data.provider] || 0) + 1;
   return String((r.data && r.data.text) || '').trim();
 }
+var scanNote = '';
 async function scanPictures(items, say2) {
-  var idx = 0, done = 0, stop = '', got = 0;
-  var worker = async function (lane) {
-    while (idx < items.length && !stop) {
-      var it = items[idx++], txt = '', blob = null;
-      try { blob = await it.get(); } catch (e) { blob = null; }
-      if (blob) {
-        for (var t = 0; t < 2 && !txt && !stop; t++) {
-          try { txt = await scanOne(blob, lane); } catch (e) { var em = (e && e.message) || ''; if (/used your AI questions/.test(em)) stop = em; }
-        }
+  var done = 0, stop = '', got = 0, lanes = ['A', 'B', 'C'];
+  var pass = async function (list, shift) {
+    var idx = 0;
+    var worker = async function (lane) {
+      while (idx < list.length && !stop) {
+        var it = list[idx++], txt = '', failed = true;
+        try { it.blob = it.blob || await it.get(); } catch (e) { it.blob = null; }
+        if (!it.blob) { it.state = 'none'; done++; continue; } // this slide has no picture
+        try { txt = await scanOne(it.blob, lane); failed = false; } catch (e) { var em = (e && e.message) || ''; if (/used your AI questions/.test(em)) stop = em; }
+        if (!failed) { it.state = 'ok'; if (txt && !/^NO TEXT/i.test(txt)) { it.rec.t = (txt + (it.rec.t ? '\n' + it.rec.t : '')).trim(); got++; } }
+        else it.state = 'fail';
+        done++; say2('Scanning pictures: ' + Math.min(done, items.length) + ' of ' + items.length + '...');
       }
-      if (txt && !/^NO TEXT/i.test(txt)) { it.rec.t = (txt + (it.rec.t ? '\n' + it.rec.t : '')).trim(); got++; }
-      done++; say2('Scanning pictures: ' + done + ' of ' + items.length + '...');
-    }
+    };
+    await Promise.all(lanes.concat(lanes).map(function (l, i) { return worker(lanes[(i + shift) % 3]); })); // six at once: two per lane
   };
-  await Promise.all([worker('A'), worker('B'), worker('C')]);
+  await pass(items, 0);
+  var bad = items.filter(function (x) { return x.state === 'fail'; });
+  if (bad.length && !stop) { say2('Trying ' + bad.length + ' pictures again...'); done = items.length - bad.length; await pass(bad, 1); bad = items.filter(function (x) { return x.state === 'fail'; }); }
   if (stop) throw new Error('Scanning stopped after ' + done + ' of ' + items.length + ': ' + stop + ' Ask the admin to raise DAILY_CAP_VISION, then upload again.');
   if (!got && items.length) throw new Error('The scan found no text. Check that the vision models are working in Admin, AI check.');
+  var by = Object.keys(scanStats).map(function (k) { return k + ' ' + scanStats[k]; }).join(', ');
+  scanNote = (by ? ' [answered by: ' + by + ']' : '') + (bad.length ? ' ' + bad.length + ' of ' + items.length + ' pictures could not be read (slide/page numbers: ' + bad.map(function (x) { return x.rec.n; }).filter(Boolean).join(', ') + '). Choose the file again to scan them again.' : ' All pictures scanned.');
 }
 async function addMat() {
   var t = $('m_title').value.trim(), c = $('m_body').value.trim();

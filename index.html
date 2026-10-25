@@ -157,7 +157,7 @@ details.acc[open]>summary::after{content:'\2013'}
 .two .in,.two .fld{min-width:0;max-width:100%}
 input[type=date].in,input[type=time].in{min-width:0}
 
-/* ---------- Mentor, the AI assistant ---------- */
+/* ---------- Sage, the AI assistant ---------- */
 .morb{position:fixed;right:20px;bottom:calc(98px + env(safe-area-inset-bottom,0px));width:50px;height:50px;border:0;padding:0;background:none;border-radius:50%;z-index:40;cursor:pointer;animation:mfloat 4.5s ease-in-out infinite;transition:opacity .3s,transform .3s;filter:drop-shadow(0 6px 14px rgba(255,120,60,.30)) drop-shadow(0 2px 6px rgba(124,92,255,.35))}
 .morb.dim{opacity:.35}
 .morb:active{transform:scale(.94)}
@@ -2154,16 +2154,16 @@ function render() {
   }
 }
 
-/* ---------- Mentor: the AI assistant (typed and spoken) ---------- */
-var MENTOR_NAME = 'Mentor';
-var mt = {open: false, mode: 'student', msgs: [], busy: false, state: 'idle', pending: null, voice: true, draft: '', interim: '', rec: null, spokeLast: false};
+/* ---------- Sage: the AI assistant (typed and spoken) ---------- */
+var MENTOR_NAME = 'Sage';
+var mt = {open: false, mode: 'student', upload: null, msgs: [], busy: false, state: 'idle', pending: null, voice: true, draft: '', interim: '', rec: null, spokeLast: false};
 var M_SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 var M_APPROVE = /^\s*(yes|yeah|yep|approve|approved|confirm|confirmed|go ahead|do it|okay|ok|sure|proceed)\b/i;
 var M_CANCEL = /^\s*(no|nope|cancel|stop|reject|don't|do not|never mind|nevermind)\b/i;
 function mIntent(t) { return M_CANCEL.test(t) ? 'cancel' : M_APPROVE.test(t) ? 'approve' : 'other'; }
 
 function mPlan() { return typeof loadPlan === 'function'; }
-async function mContext() {
+async function mContext(text) {
   var c = {today: today(), weekday: new Date().toLocaleDateString('en-GB', {weekday: 'long'}), time: new Date().toTimeString().slice(0, 5), mode: mt.mode,
     courses: (D.courses || []).map(function (x) { var p = (D.prog || {})[x.id] || {}; return {id: String(x.id), name: x.name, code: courseCode(x), topics_done: p.taught || 0, topics_total: p.total || 0}; }),
     due: {cards: (D.due || {}).cards || 0, questions: (D.due || {}).qs || 0}, streak: D.streak || 0, events: [], tests: [], features: {planner: mPlan()}};
@@ -2180,10 +2180,166 @@ async function mContext() {
       var s = function (r) { return (r.data || []).map(function (x) { var o = {}; Object.keys(x).forEach(function (k) { o[k] = x[k] == null ? null : String(x[k]); }); return o; }); };
       var tx = await Promise.all([sb.from('textbooks').select('id,title').order('title').limit(100), sb.from('region_courses').select('region').limit(1000)]), seen = {}, regs = [];
       (tx[1].data || []).forEach(function (r) { if (r.region && !seen[r.region]) { seen[r.region] = 1; regs.push(r.region); } });
-      c.admin = {universities: s(a[0]), faculties: s(a[1]), programs: s(a[2]), textbooks: s(tx[0]), regions: regs};
-    } catch (e) { c.admin = {universities: [], faculties: [], programs: [], textbooks: [], regions: []}; }
+      var cq = await sb.from('courses').select('code,name').limit(3000), cseen = {}, codes = [];
+      (cq.data || []).forEach(function (x) { var k = courseCode(x); if (k && !cseen[k]) { cseen[k] = 1; codes.push(k + '|' + String(x.name || '').replace(/\s+/g, ' ').slice(0, 34)); } });
+      codes.sort();
+      c.admin = {universities: s(a[0]), faculties: s(a[1]), programs: s(a[2]), textbooks: s(tx[0]), regions: regs, codes: codes};
+    } catch (e) { c.admin = {universities: [], faculties: [], programs: [], textbooks: [], regions: [], codes: []}; }
   }
+  c.refs = await mRefs(text, c.admin ? c.admin.textbooks : null);
   return c;
+}
+
+/* ---- Lookup: before each admin message, find the chapters and topics the person named ---- */
+var M_STOP = {};
+'chapter chapters topic topics textbook textbooks lesson lessons build builds make teach explain please about from with this that these those them their there where which what when does into your have need want like also then than just some more only course courses lecture note notes volume edition book books load all the and for connected'.split(' ').forEach(function (w) { M_STOP[w] = 1; });
+async function mRefs(text, books) {
+  var t = String(text || ''), refs = [], seen = {};
+  if (!/chapter|topic|textbook|book|lesson|teach|build|load|note|lecture|pdf|file|slide|handout/i.test(t)) return refs;
+  var add = function (r) { var k = r.kind + r.id; if (!seen[k] && refs.length < 12) { seen[k] = 1; refs.push(r); } };
+  try {
+    var low = t.toLowerCase(), all = low.match(/[a-z]{3,}/g) || [], bookName = {}, jobs = [], fjobs = [];
+    var uniq = {}, words = all.filter(function (w) { return w.length >= 5 && !M_STOP[w] && !uniq[w] && (uniq[w] = 1); }).sort(function (a, b) { return b.length - a.length; }).slice(0, 3);
+    if (books) { // admin: textbook chapters and topics
+      (books || []).forEach(function (b) { bookName[b.id] = b.title; });
+      var cm = low.match(/chapter\s*(?:no\.?|number)?\s*(\d{1,3})/);
+      if (cm && books.length) { // "chapter 5" plus a textbook named in the message
+        var best = 0, picked = [];
+        books.forEach(function (b) {
+          var tw = String(b.title).toLowerCase().match(/[a-z]{3,}/g) || [], sc = tw.filter(function (w) { return all.indexOf(w) > -1 && !M_STOP[w]; }).length;
+          if (sc > best) { best = sc; picked = [b]; } else if (sc === best && sc > 0) picked.push(b);
+        });
+        if (!picked.length && books.length === 1) picked = books;
+        picked.slice(0, 3).forEach(function (b) { jobs.push(sb.from('textbook_chapters').select('id,textbook_id,chapter_no,title').eq('textbook_id', b.id).eq('chapter_no', cm[1]).limit(3)); });
+      }
+      words.forEach(function (w) {
+        jobs.push(sb.from('textbook_chapters').select('id,textbook_id,chapter_no,title').ilike('title', '%' + w + '%').limit(4));
+        jobs.push(sb.from('textbook_topics').select('id,chapter_id,title').ilike('title', '%' + w + '%').limit(4));
+      });
+    }
+    // lecture notes and PDFs already uploaded to the person's own courses
+    var mine = D.courses || [], ids = mine.map(function (c) { return c.id; });
+    if (ids.length && /note|lecture|pdf|file|slide|handout|lesson|build|teach/i.test(t)) {
+      var byCode = {}, rx = /\b([a-z]{2,4})\s*-?\s*([1-9][1-9][0-9])\b/gi, m;
+      while ((m = rx.exec(t))) byCode[(m[1] + m[2]).toUpperCase()] = 1;
+      var cids = mine.filter(function (c) { return byCode[courseCode(c)]; }).map(function (c) { return c.id; });
+      if (cids.length) fjobs.push(sb.from('course_files').select('id,course_id,title').in('course_id', cids).order('created_at', {ascending: false}).limit(8));
+      words.forEach(function (w) { fjobs.push(sb.from('course_files').select('id,course_id,title').in('course_id', ids).ilike('title', '%' + w + '%').limit(4)); });
+    }
+    var out = await Promise.all(jobs), fout = await Promise.all(fjobs);
+    out.forEach(function (r) {
+      (r.data || []).forEach(function (x) {
+        if (x.chapter_no !== undefined) add({kind: 'chapter', id: String(x.id), textbook: bookName[x.textbook_id] || null, chapter_no: x.chapter_no, title: String(x.title || '').slice(0, 80)});
+        else add({kind: 'topic', id: String(x.id), chapter_id: String(x.chapter_id), title: String(x.title || '').slice(0, 80)});
+      });
+    });
+    fout.forEach(function (r) {
+      (r.data || []).forEach(function (x) {
+        var c = mine.filter(function (y) { return String(y.id) === String(x.course_id); })[0];
+        add({kind: 'file', id: String(x.id), course_id: String(x.course_id), course: c ? courseCode(c) : null, title: String(x.title || '').slice(0, 80)});
+      });
+    });
+  } catch (e) { /* the assistant still works without the lookup */ }
+  return refs;
+}
+
+/* ---- Upload to Sage (admin): a CSV, pictures or a PDF of past questions. Nothing is saved until the admin approves. ---- */
+var PQ_PROMPT = 'You read one page picture of a university past question paper. Return ONLY a JSON object, with no other words: {"course_code":"the course code printed on the page, such as ANA 231, or empty","year":2023 or null,"school":"the school or exam name, or empty","questions":[{"stem":"the question exactly as printed","options":["option text without its letter"],"answer":"one letter A to D only if an answer key or tick is printed on the page, otherwise empty","kind":"mcq or short or essay","topic":"empty"}]}. For multiple choice keep the options in order and drop the letter labels. If a question is cut off, include what you can read. Never invent an answer. If the page has no questions, return {"questions":[]}.';
+function mParsePQ(text) {
+  var t = String(text || '').replace(/```json|```/g, ''), a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a < 0 || b <= a) return null;
+  try { var j = JSON.parse(t.slice(a, b + 1)); return j && typeof j === 'object' ? j : null; } catch (e) { return null; }
+}
+function mPqRow(q) {
+  if (!q || typeof q.stem !== 'string') return null;
+  var stem = q.stem.replace(/\s+/g, ' ').trim().slice(0, 1500); if (stem.length < 8) return null;
+  var o = Array.isArray(q.options) ? q.options.map(function (x) { return String(x).replace(/^\(?[A-Da-d][\).:]\s+/, '').trim().slice(0, 300); }).filter(Boolean).slice(0, 6) : [];
+  if (o.length < 2) o = [];
+  var kind = ['mcq', 'short', 'essay'].indexOf(q.kind) > -1 ? q.kind : (o.length ? 'mcq' : 'short'); if (kind === 'mcq' && !o.length) kind = 'short';
+  var ans = String(q.answer || '').trim().slice(0, 1500); if (kind === 'mcq' && /^[a-d]$/i.test(ans)) ans = ans.toUpperCase();
+  return {topic: String(q.topic || '').trim().slice(0, 160) || null, kind: kind, stem: stem, options: o.length ? o : null, answer: ans || null, explanation: null};
+}
+async function scanPQ(blob, lane) {
+  var url = await toJpegUrl(blob);
+  var r = await sb.functions.invoke('ai-router', {body: {task: 'vision', lane: lane, system: PQ_PROMPT, max_tokens: 3500,
+    messages: [{role: 'user', content: [{type: 'image_url', image_url: {url: url}}, {type: 'text', text: 'Read the questions on this page.'}]}]}});
+  if (r.error) { var m = ''; try { m = (await r.error.context.json()).error; } catch (e) {} throw new Error(m || 'The scan did not answer.'); }
+  return mParsePQ((r.data && r.data.text) || '');
+}
+function mProposeUpload() {
+  var u = mt.upload; if (!u) return;
+  var n = u.rows.length, label = 'Save ' + n + ' past question' + (n === 1 ? '' : 's') + (u.kind === 'scan' ? ' to ' + u.code + (u.year ? ' (' + u.year + ')' : '') : ' from ' + u.name);
+  mt.pending = [{type: 'save_upload', label: label, confirm: 'approve', args: {}}];
+  var m = 'Ready: ' + label + '. Duplicates are skipped. Say approve, or tap Approve.';
+  mPush('assistant', m); mRender(); mSpeak(m);
+}
+async function mReadCsv(file) {
+  var r = readCSV(await file.text(), null);
+  mt.upload = {kind: 'csv', name: file.name || 'the file', rows: r.rows};
+  var codes = {}; r.rows.forEach(function (x) { codes[x.course_code] = 1; });
+  var nc = Object.keys(codes).length, m = 'I read ' + r.rows.length + ' question' + (r.rows.length === 1 ? '' : 's') + ' for ' + nc + ' course' + (nc === 1 ? '' : 's') + '.';
+  if (r.missing.length) m += ' I skipped rows whose course I could not find: ' + r.missing.slice(0, 6).join(', ') + (r.missing.length > 6 ? ' and more' : '') + '.';
+  if (r.bad.length) m += ' ' + r.bad.length + ' row' + (r.bad.length === 1 ? ' has' : 's have') + ' no question text.';
+  if (!r.rows.length) { mt.upload = null; mPush('assistant', m + ' Nothing to save. Check that the first row has the headings course, question, options, answer.'); return; }
+  mPush('assistant', m); mProposeUpload();
+}
+async function mReadPictures(files) {
+  var pages = [], capped = false;
+  for (var i = 0; i < files.length; i++) {
+    var f = files[i];
+    if (/pdf/i.test(f.type) || /\.pdf$/i.test(f.name || '')) {
+      await libPdfJs();
+      var pdf = await window.pdfjsLib.getDocument({data: await f.arrayBuffer()}).promise;
+      for (var p = 1; p <= pdf.numPages; p++) {
+        if (pages.length >= 15) { capped = true; break; }
+        pages.push({get: (function (d, n) { return async function () { return await pdfPagePic(await d.getPage(n)); }; })(pdf, p)});
+      }
+    } else if (/^image\//.test(f.type)) { if (pages.length >= 15) capped = true; else pages.push({blob: f}); }
+  }
+  if (!pages.length) throw new Error('Please upload a CSV, a picture or a PDF.');
+  var idx = 0, done = 0, stop = '', results = [];
+  var worker = async function (lane) {
+    while (idx < pages.length && !stop) {
+      var it = pages[idx++], j = null;
+      try { var blob = it.blob || await it.get(); j = await scanPQ(blob, lane); } catch (e) { var em = (e && e.message) || ''; if (/used your AI questions/.test(em)) stop = em; }
+      results.push(j); done++;
+      var st = $('mstat'); if (st) st.textContent = 'Reading page ' + Math.min(done, pages.length) + ' of ' + pages.length + '...';
+    }
+  };
+  await Promise.all(['A', 'B', 'C'].map(worker));
+  if (stop) throw new Error(stop);
+  var tally = {}, yrs = {}, school = '', rows = [], seenStem = {}, failed = 0;
+  results.forEach(function (j) {
+    if (!j) { failed++; return; }
+    var cc = codeStr(j.course_code); if (cc) tally[cc] = (tally[cc] || 0) + 1;
+    var y = parseInt(j.year, 10); if (y >= 1980 && y <= 2100) yrs[y] = (yrs[y] || 0) + 1;
+    if (!school && typeof j.school === 'string') school = j.school.trim().slice(0, 120);
+    (Array.isArray(j.questions) ? j.questions : []).forEach(function (q) { var r = mPqRow(q); if (r && !seenStem[r.stem.toLowerCase()]) { seenStem[r.stem.toLowerCase()] = 1; rows.push(r); } });
+  });
+  var top = function (o) { var b = '', n = 0; Object.keys(o).forEach(function (k) { if (o[k] > n) { n = o[k]; b = k; } }); return b; };
+  var code = top(tally), yr = parseInt(top(yrs), 10) || null;
+  if (!rows.length) { mPush('assistant', 'I could not find any questions in ' + (pages.length === 1 ? 'that picture' : 'those pages') + '. Try a clearer, straighter picture.'); return; }
+  var known = code && adm.codes && adm.codes[code];
+  mt.upload = {kind: 'scan', code: known ? code : '', year: yr, school: school, rows: rows};
+  var noAns = rows.filter(function (r) { return !r.answer; }).length;
+  var m = 'I read ' + rows.length + ' question' + (rows.length === 1 ? '' : 's') + ' from ' + pages.length + ' page' + (pages.length === 1 ? '' : 's') + '.'
+    + (known ? ' The paper says ' + code + (yr ? ', ' + yr : '') + '.' : code ? ' The paper says ' + code + ', but I cannot find that course.' : ' I could not find a course code on the paper.')
+    + (noAns ? ' ' + noAns + ' have no answer, and I left them empty.' : '')
+    + (failed ? ' ' + failed + ' page' + (failed === 1 ? '' : 's') + ' could not be read, so upload ' + (failed === 1 ? 'it' : 'them') + ' again.' : '') + (capped ? ' I only read the first 15 pages.' : '')
+    + ' First questions: ' + rows.slice(0, 3).map(function (r, i) { return (i + 1) + '. ' + r.stem.slice(0, 90); }).join(' ');
+  mPush('assistant', m);
+  if (known) mProposeUpload(); else { mPush('assistant', 'Tell me which course these belong to, for example "these are for ANA 231, 2023", and I will ask you to approve.'); }
+}
+async function mAttach(files) {
+  if (!files.length || mt.busy || !isAdmin || mt.mode !== 'admin') return;
+  mt.busy = true; mt.pending = null; mt.upload = null; mSet('think');
+  var f0 = files[0], name = f0.name || 'file';
+  mPush('user', 'Uploaded ' + (files.length > 1 ? files.length + ' files, starting with ' : '') + name); mRender();
+  try {
+    if (!adm.codes || !Object.keys(adm.codes).length) { try { await loadAdmin(); } catch (e) {} }
+    if (/\.csv$/i.test(name) || /csv/i.test(f0.type)) await mReadCsv(f0); else await mReadPictures(files);
+  } catch (e) { mPush('assistant', 'I could not read that: ' + ((e && e.message) || 'something went wrong') + '.'); }
+  mt.busy = false; mSet('idle'); mRender();
 }
 
 /* The actions the assistant may propose. Each one runs with the signed-in person's own session,
@@ -2214,6 +2370,66 @@ var MX = {
     if (view === 'plan' && mPlan()) { await loadPlan(); render(); } return 'Deleted the event';
   },
   build_textbook_lessons: async function (a) { return await mBulkStart(a); },
+  make_more_flashcards: async function (a) {
+    var c = (D.courses || []).filter(function (x) { return String(x.id) === String(a.course_id); })[0];
+    if (!c) throw new Error('That course is not one of yours.');
+    var code = courseCode(c); if (!code) throw new Error('This course has no course code, so I cannot find past questions for it.');
+    var n = Math.max(1, Math.min(30, parseInt(a.count, 10) || 10));
+    var cards = await sb.from('flashcards').select('question,step').eq('user_id', U.id).eq('course_id', c.id).limit(5000); await mOk(cards);
+    var have = {}, open = 0; (cards.data || []).forEach(function (x) { have[String(x.question).trim()] = 1; if (x.step < 3) open++; });
+    var qs = await sb.from('questions').select('stem,options,answer,explanation').eq('course_code', code).limit(5000); await mOk(qs);
+    var pool = [];
+    (qs.data || []).forEach(function (q) {
+      var o = q.options || [], ai = ansIdx(q), ans = ai > -1 ? o[ai] : (q.answer || '');
+      if (!ans && !q.explanation) return;
+      var front = q.stem + (o.length ? '\n' + o.map(function (x, i) { return String.fromCharCode(65 + i) + '. ' + x; }).join('\n') : '');
+      if (have[front.trim()]) return; have[front.trim()] = 1;
+      pool.push({question: front, answer: (ans || 'See explanation') + (q.explanation ? '\n\n' + q.explanation : '')});
+    });
+    if (!pool.length) return 'There are no more past questions to turn into cards for ' + code + '. Ask me for a specific card on a topic if you want one';
+    for (var i = pool.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)), t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+    var rows = pool.slice(0, n).map(function (p) { return {user_id: U.id, course_id: c.id, question: p.question, answer: p.answer, origin: 'manual', step: 0, due_date: addDays(1)}; });
+    await mOk(await sb.from('flashcards').insert(rows));
+    await loadHome(); if (view === 'home') render();
+    return 'Made ' + rows.length + ' new flashcard' + (rows.length === 1 ? '' : 's') + ' for ' + code + (open ? '. You still have ' + open + ' card' + (open === 1 ? '' : 's') + ' to master' : '');
+  },
+  build_note_lesson: async function (a) {
+    if (building) throw new Error('A lesson is already being built. Please wait for it to finish.');
+    await openCourse(a.course_id);
+    if (!cur || String(cur.id) !== String(a.course_id)) throw new Error('I could not open that course.');
+    if (window.innerWidth < 900) { mt.open = false; mRender(); }
+    runBuild(a.file_id); // runs in the background; the course screen shows the progress
+    return 'Started building lessons from your course file. Keep the app open until it finishes';
+  },
+  save_upload: async function () {
+    var u = mt.upload; if (!u || !u.rows || !u.rows.length) throw new Error('There is nothing to save. Please upload the file again.');
+    var rows = u.rows.map(function (r) { return {course_code: r.course_code || u.code, topic: r.topic || null, school: r.school || u.school || null, year: r.year || u.year || null, kind: r.kind, stem: r.stem, options: r.options || null, answer: r.answer || null, explanation: r.explanation || null}; });
+    var codes = []; rows.forEach(function (r) { if (codes.indexOf(r.course_code) < 0) codes.push(r.course_code); });
+    var ex = await sb.from('questions').select('course_code,year,stem').in('course_code', codes).limit(20000); await mOk(ex);
+    var key = function (r) { return r.course_code + '|' + (r.year || 0) + '|' + r.stem; }, seen = {};
+    (ex.data || []).forEach(function (e) { seen[key(e)] = 1; });
+    var fresh = rows.filter(function (r) { var k = key(r); if (seen[k]) return false; seen[k] = 1; return true; });
+    for (var i = 0; i < fresh.length; i += 100) await mOk(await sb.from('questions').insert(fresh.slice(i, i + 100)));
+    mt.upload = null;
+    return 'Saved ' + fresh.length + ' past question' + (fresh.length === 1 ? '' : 's') + (rows.length > fresh.length ? ', and skipped ' + (rows.length - fresh.length) + ' already in the bank' : '');
+  },
+  add_past_questions: async function (a) {
+    var code = String(a.course_code || '').toUpperCase().replace(/\s+/g, ''), rows = [];
+    (a.questions || []).forEach(function (q) {
+      var o = Array.isArray(q.options) && q.options.length ? q.options.map(function (x) { return String(x).trim(); }) : null;
+      var kind = ['mcq', 'short', 'essay'].indexOf(q.kind) > -1 ? q.kind : (o ? 'mcq' : 'short'), ans = String(q.answer || '').trim();
+      if (kind === 'mcq' && /^[a-d]$/i.test(ans)) ans = ans.toUpperCase();
+      rows.push({course_code: code, topic: String(q.topic || '').trim() || null, school: String(a.school || '').trim() || null, year: a.year || null, kind: kind, stem: String(q.stem).trim(), options: o, answer: ans || null, explanation: String(q.explanation || '').trim() || null});
+    });
+    if (!rows.length) throw new Error('There were no questions to save.');
+    var ex = await sb.from('questions').select('year,stem').eq('course_code', code).limit(20000);
+    await mOk(ex);
+    var key = function (r) { return (r.year || 0) + '|' + r.stem; }, have = {};
+    (ex.data || []).forEach(function (e) { have[key(e)] = 1; });
+    var fresh = rows.filter(function (r) { var k = key(r); if (have[k]) return false; have[k] = 1; return true; });
+    if (fresh.length) await mOk(await sb.from('questions').insert(fresh));
+    return 'Saved ' + fresh.length + ' past question' + (fresh.length === 1 ? '' : 's') + ' to ' + code + (rows.length > fresh.length ? ', and skipped ' + (rows.length - fresh.length) + ' already in the bank' : '');
+  },
   library_status: async function () { var t = await mLibraryStatus(); mPush('assistant', t); mRender(); return t; },
   add_university: async function (a) { await mOk(await sb.from('universities').insert({name: a.name.trim(), country: (a.country || '').trim() || null})); await mAdm(); return 'Added university ' + a.name; },
   add_faculty: async function (a) { await mOk(await sb.from('faculties').insert({university_id: a.university_id, name: a.name.trim()})); await mAdm(); return 'Added faculty ' + a.name; },
@@ -2236,13 +2452,14 @@ async function mBulkScope(a) {
   var rc = await mAll(function (x, y) { return sb.from('region_courses').select('region,course_id').range(x, y); }), courseOf = {};
   rc.forEach(function (r) { if (r.region && !courseOf[r.region]) courseOf[r.region] = r.course_id; });
   var chs = await mAll(function (x, y) { return sb.from('textbook_chapters').select('id,textbook_id,region,chapter_no,title').range(x, y); });
-  chs = chs.filter(function (c) { return courseOf[c.region] && (a.scope === 'all' || (a.scope === 'textbook' && String(c.textbook_id) === String(a.textbook_id)) || (a.scope === 'region' && c.region === a.region)); });
+  chs = chs.filter(function (c) { return courseOf[c.region] && (a.scope === 'all' || (a.scope === 'textbook' && String(c.textbook_id) === String(a.textbook_id)) || (a.scope === 'region' && c.region === a.region) || ((a.scope === 'chapter' || a.scope === 'topic') && String(c.id) === String(a.chapter_id))); });
   var tps = await mAll(function (x, y) { return sb.from('textbook_topics').select('id,chapter_id').range(x, y); });
   var lz = await mAll(function (x, y) { return sb.from('lessons').select('material_id,status').like('material_id', 'tbt:%').range(x, y); });
   var ready = {}; lz.forEach(function (l) { if (l.status === 'ready') ready[l.material_id] = 1; });
   var byCh = {}; tps.forEach(function (t) { (byCh[t.chapter_id] = byCh[t.chapter_id] || []).push(t.id); });
   var toPlan = [], todo = [];
   chs.forEach(function (c) { var t = byCh[c.id] || []; if (!t.length) toPlan.push(c); t.forEach(function (id) { if (!ready['tbt:' + id]) todo.push({topic_id: id, course_id: courseOf[c.region], chapter_id: c.id}); }); });
+  if (a.scope === 'topic') todo = todo.filter(function (x) { return String(x.topic_id) === String(a.topic_id); });
   return {chapters: chs, toPlan: toPlan, todo: todo, courseOf: courseOf};
 }
 async function mBulkCount(a) { var s = await mBulkScope(a); return {chapters: s.chapters.length, toPlan: s.toPlan.length, topics: s.todo.length}; }
@@ -2253,6 +2470,7 @@ function mBulkLabel(c) {
 async function mBulkStart(a) {
   if (mt.job && mt.job.running) throw new Error('A build is already running.');
   var s = await mBulkScope(a);
+  if (!s.chapters.length) return 'That part of the textbook is not connected to a course yet, so there is nothing to build.';
   if (!s.toPlan.length && !s.todo.length) return 'Everything in that scope is already built.';
   mt.job = {running: true, stop: false, phase: 'planning', total: s.todo.length + s.toPlan.length * 8, done: 0, skipped: 0, streak: 0, failed: [], line: 'Starting'};
   mBulkLoop(s, mt.job); // keeps running in the background while the person uses the app
@@ -2341,6 +2559,13 @@ function mPush(role, text) { mt.msgs.push({role: role, content: text}); }
 async function mSend(text, spoken) {
   text = (text || '').trim(); if (!text || mt.busy) return;
   mt.spokeLast = !!spoken; mPush('user', text); mt.draft = '';
+  if (mt.upload && mt.upload.kind === 'scan' && !mt.upload.code && !mt.pending && mt.mode === 'admin') {
+    var ucc = codeStr(text), uym = text.match(/\b(19[89]\d|20\d\d)\b/);
+    if (uym) mt.upload.year = parseInt(uym[1], 10);
+    if (ucc && adm.codes && adm.codes[ucc]) { mt.upload.code = ucc; mProposeUpload(); return; }
+    if (ucc) { mPush('assistant', 'I cannot find the course ' + ucc + ' in your courses. Please check the code and tell me again.'); mRender(); return; }
+    if (uym) { mPush('assistant', 'Got it, the year is ' + uym[1] + '. Which course are these for?'); mRender(); return; }
+  }
   if (mt.job && mt.job.running && !mt.pending && mIntent(text) === 'cancel') { mt.job.stop = true; mt.job.line = 'Stopping after the topics in progress'; mJobUpdate(); mPush('assistant', 'Okay, I will stop after the topics in progress.'); mRender(); mSpeak('Okay, stopping.'); return; }
   // While a proposal waits, a spoken or typed "approve" or "cancel" answers it without calling the AI.
   if (mt.pending) {
@@ -2349,7 +2574,7 @@ async function mSend(text, spoken) {
     if (w === 'cancel') { mt.pending = null; mPush('assistant', 'Okay, I cancelled that.'); mRender(); mSpeak('Okay, cancelled.'); return; }
   }
   mt.busy = true; mSet('think'); mRender();
-  var ctx = await mContext(), res;
+  var ctx = await mContext(text), res;
   try {
     var r = await sb.functions.invoke('assistant', {body: {message: text, mode: mt.mode, context: ctx, history: mt.msgs.slice(-9, -1)}});
     res = r.data; if (r.error || !res) res = {reply: 'I could not reach the assistant. Please try again.', actions: []};
@@ -2357,7 +2582,7 @@ async function mSend(text, spoken) {
   mt.busy = false;
   var acts = res.actions || [];
   for (var bi = acts.length - 1; bi >= 0; bi--) if (acts[bi].type === 'build_textbook_lessons') {
-    try { var cnt = await mBulkCount(acts[bi].args); if (!cnt.topics && !cnt.toPlan) { acts.splice(bi, 1); res.reply = (res.reply || '') + ' Everything in that scope is already built.'; } else acts[bi].label = mBulkLabel(cnt); }
+    try { var cnt = await mBulkCount(acts[bi].args); if (!cnt.topics && !cnt.toPlan) { acts.splice(bi, 1); res.reply = (res.reply || '') + (cnt.chapters ? ' Everything in that scope is already built.' : ' That part of the textbook is not connected to a course yet, so there is nothing to build.'); } else acts[bi].label = mBulkLabel(cnt); }
     catch (e) { acts[bi].label = (acts[bi].label || 'Build lessons') + ' (I could not count the work: ' + ((e && e.message) || 'error') + ')'; }
   }
   res.actions = acts;
@@ -2409,19 +2634,21 @@ function mentorSync() {
       else if (k === 'chip') mSend(v, false);
       else if (k === 'approve') mApprove(false);
       else if (k === 'cancel') { mt.pending = null; mPush('assistant', 'Okay, I cancelled that.'); mRender(); }
+      else if (k === 'attach') { var fi = $('mfile'); if (fi) fi.click(); }
       else if (k === 'voice') { mt.voice = !mt.voice; if (!mt.voice) try { window.speechSynthesis.cancel(); } catch (x) {} mRender(); }
       else if (k === 'jobstop') { if (mt.job) { mt.job.stop = true; mt.job.line = 'Stopping after the topics in progress'; mJobUpdate(); } }
       else if (k === 'mode') { mt.mode = v; mt.pending = null; mRender(); }
     });
     p.addEventListener('keydown', function (e) { if (e.target.id === 'mta' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); mSend(e.target.value, false); } });
     p.addEventListener('input', function (e) { if (e.target.id === 'mta') mt.draft = e.target.value; });
+    p.addEventListener('change', function (e) { if (e.target.id === 'mfile') { var fl = Array.prototype.slice.call(e.target.files || []); e.target.value = ''; mAttach(fl); } });
   }
   o.hidden = !show || mt.open; mOrbBadge(); if (!show && mt.open) { mt.open = false; mRender(); }
 }
 function mRender() {
   var p = $('mpanel'); if (!p) return; p.hidden = !mt.open; if (!mt.open) { mentorSync(); return; }
   var o2 = $('morb'); if (o2) o2.hidden = true;
-  var chips = mt.mode === 'admin' ? ['Build all lessons', 'How many lessons are built?', 'Add a course', 'Add a department', 'What is missing in the app?'] : ['Plan my day', 'How ready am I?', 'Add a test'];
+  var chips = mt.mode === 'admin' ? ['Build all lessons', 'How many lessons are built?', 'Add a course', 'Add a department', 'What is missing in the app?'] : ['Plan my day', 'How ready am I?', 'Add a test', 'Make new flashcards'];
   var msgs = mt.msgs.map(function (m) { return '<div class="mb ' + (m.role === 'user' ? 'u' : 'a') + '">' + esc(m.content) + '</div>'; }).join('');
   var prop = '';
   if (mt.pending) {
@@ -2430,8 +2657,8 @@ function mRender() {
   }
   var modeBar = isAdmin ? '<div class="mmode"><button data-m="mode" data-v="student" class="' + (mt.mode === 'student' ? 'on' : '') + '">Study</button><button data-m="mode" data-v="admin" class="' + (mt.mode === 'admin' ? 'on' : '') + '">Admin</button></div>' : '';
   p.innerHTML = '<div class="mhead" id="mhead"><div class="o">' + mOrb() + '</div><div class="t"><b>' + esc(MENTOR_NAME) + '</b><div id="mstat">' + esc(mStatus()) + '</div></div>' + modeBar + '<button class="back" data-m="voice" aria-label="Voice replies" style="width:40px;height:40px;font-size:13px;font-weight:700">' + (mt.voice ? 'On' : 'Off') + '</button><button class="back" data-m="close" aria-label="Close">&times;</button></div>'
-    + '<div class="mmsgs" id="mmsgs">' + (msgs || '<div class="mb a">Hi, I am ' + esc(MENTOR_NAME) + '. ' + (mt.mode === 'admin' ? 'Tell me what to set up and I will ask you to approve it.' : 'Tell me what you need: planning, tests, questions or flashcards.') + '</div>') + prop + (!mt.msgs.length ? '<div class="mchips">' + chips.map(function (c) { return '<button data-m="chip" data-v="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') + '</div>' : '') + '</div>'
-    + '<div id="mjob">' + mJobHtml() + '</div><div class="mrow"><textarea id="mta" rows="1" placeholder="Type or tap the mic">' + esc(mt.draft) + '</textarea>' + (M_SR ? '<button class="mic' + (mt.state === 'listen' ? ' on' : '') + '" data-m="mic" aria-label="Talk">' + (mt.state === 'listen' ? 'Stop' : 'Talk') + '</button>' : '') + '<button class="send" data-m="send" aria-label="Send">Send</button></div>';
+    + '<div class="mmsgs" id="mmsgs">' + (msgs || '<div class="mb a">Hi, I am ' + esc(MENTOR_NAME) + '. ' + (mt.mode === 'admin' ? 'Tell me what to set up and I will ask you to approve it. Tap + to upload past questions as a CSV, a picture or a PDF.' : 'Tell me what you need: planning, tests, questions or flashcards.') + '</div>') + prop + (!mt.msgs.length ? '<div class="mchips">' + chips.map(function (c) { return '<button data-m="chip" data-v="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') + '</div>' : '') + '</div>'
+    + '<div id="mjob">' + mJobHtml() + '</div><div class="mrow"><textarea id="mta" rows="1" placeholder="Type or tap the mic">' + esc(mt.draft) + '</textarea>' + (M_SR ? '<button class="mic' + (mt.state === 'listen' ? ' on' : '') + '" data-m="mic" aria-label="Talk">' + (mt.state === 'listen' ? 'Stop' : 'Talk') + '</button>' : '') + (mt.mode === 'admin' && isAdmin ? '<button data-m="attach" aria-label="Upload a CSV, picture or PDF">+</button><input type="file" id="mfile" hidden multiple accept=".csv,text/csv,image/*,application/pdf">' : '') + '<button class="send" data-m="send" aria-label="Send">Send</button></div>';
   var h = $('mhead'); if (h) h.className = 'mhead ' + (mt.state === 'idle' ? '' : mt.state);
   var box = $('mmsgs'); if (box) box.scrollTop = box.scrollHeight;
 }

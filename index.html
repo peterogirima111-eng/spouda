@@ -89,6 +89,40 @@ body{overflow-wrap:anywhere}
 img,svg{max-width:100%}
 :focus-visible{outline:2px solid #2DD4BF;outline-offset:2px}
 .in:focus-visible{outline-offset:0}
+/* ---------- Mentor, the AI assistant ---------- */
+.morb{position:fixed;right:16px;bottom:calc(92px + env(safe-area-inset-bottom,0px));width:64px;height:64px;border:0;padding:0;background:none;border-radius:50%;z-index:40;cursor:pointer}
+.morb .ring,.mhead .ring{position:absolute;inset:-5px;border-radius:50%;background:conic-gradient(#ff9a3c,#ff5e62,#ffd34e,#ff9a3c);animation:mspin 6s linear infinite;opacity:.9}
+.morb .disc,.mhead .disc{position:absolute;inset:0;border-radius:50%;background:#14123A;display:grid;place-items:center;overflow:hidden;box-shadow:0 8px 22px rgba(255,120,60,.35)}
+.morb img,.mhead img{width:62%;height:62%;object-fit:contain}
+.morb.listen .ring,.mhead.listen .ring{animation-duration:1.1s;opacity:1}
+.morb.think .ring,.mhead.think .ring{animation-duration:.8s;opacity:1}
+.morb.speak .disc,.mhead.speak .disc{animation:mpulse 1.1s ease-in-out infinite}
+.morb.listen{animation:mglow 1.4s ease-out infinite}
+@keyframes mspin{to{transform:rotate(360deg)}}
+@keyframes mpulse{50%{transform:scale(1.08)}}
+@keyframes mglow{0%{box-shadow:0 0 0 0 rgba(255,140,60,.55)}100%{box-shadow:0 0 0 22px rgba(255,140,60,0)}}
+@media(prefers-reduced-motion:reduce){.morb .ring,.mhead .ring{animation-duration:20s}.morb.listen,.morb.speak .disc,.mhead.speak .disc{animation:none}}
+#mpanel{position:fixed;left:0;right:0;bottom:0;height:min(86dvh,720px);z-index:60;display:flex;flex-direction:column;background:var(--navbg);border:1px solid var(--line);border-radius:24px 24px 0 0;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);padding:14px 14px calc(14px + env(safe-area-inset-bottom,0px));box-shadow:0 -12px 40px rgba(0,0,0,.35)}
+#mpanel[hidden]{display:none}
+.mhead{display:flex;align-items:center;gap:12px;padding:2px 2px 10px}
+.mhead .o{position:relative;width:40px;height:40px;flex:none}
+.mhead .o .ring{inset:-3px}
+.mhead .t{flex:1;min-width:0}.mhead .t b{font-size:16px}.mhead .t div{font-size:12.5px;color:var(--tx2)}
+.mmsgs{flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;padding:4px 2px}
+.mb{max-width:88%;padding:10px 14px;border-radius:18px;font-size:14.5px;line-height:1.5;white-space:pre-wrap}
+.mb.u{align-self:flex-end;background:var(--vi);color:#fff;border-bottom-right-radius:6px}
+.mb.a{align-self:flex-start;background:var(--glass);border:1px solid var(--line);border-bottom-left-radius:6px}
+.mprop{border:1px solid #ff9a3c;border-radius:16px;padding:12px 14px;margin:8px 0 2px;background:rgba(255,154,60,.10)}
+.mprop ul{margin:6px 0 10px;padding-left:18px;font-size:14px;line-height:1.5}
+.mrow{display:flex;gap:8px;align-items:flex-end;padding-top:10px}
+.mrow textarea{flex:1;min-height:48px;max-height:110px;resize:none;border:1px solid var(--line);background:var(--glass);color:var(--tx);border-radius:16px;padding:12px 14px;font:inherit;font-size:15px}
+.mrow button{flex:none;width:48px;height:48px;border-radius:50%;border:1px solid var(--line);background:var(--glass);display:grid;place-items:center;font-size:13px;font-weight:700}
+.mrow .mic.on{border-color:#ff9a3c;background:rgba(255,154,60,.25)}
+.mrow .send{background:var(--vi);border-color:var(--vi);color:#fff}
+.mchips{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0}
+.mchips button{border:1px solid var(--line);background:var(--glass);border-radius:999px;min-height:40px;padding:0 14px;font-size:13px;font-weight:600}
+.mmode{display:flex;gap:6px}.mmode button{border:1px solid var(--line);background:transparent;border-radius:999px;min-height:34px;padding:0 12px;font-size:12px;font-weight:700}.mmode .on{background:var(--vi);border-color:var(--vi);color:#fff}
+@media(min-width:900px){.morb{bottom:24px;right:24px}#mpanel{left:auto;right:24px;bottom:24px;width:410px;height:min(680px,calc(100dvh - 48px));border-radius:24px}}
 </style>
 </head>
 <body>
@@ -1626,7 +1660,272 @@ function render() {
   var authed = !!U && ['home', 'courses', 'course', 'practice', 'run', 'results', 'lesson', 'start', 'tb', 'plan', 'me', 'admin'].indexOf(view) > -1;
   $('app').className = 'wrap' + (!authed ? ' solo' : (view === 'run' || view === 'results' || view === 'lesson') ? ' narrow' : '');
   $('app').innerHTML = V[view]();
+  mentorSync();
   $('nav').hidden = !authed || view === 'run' || view === 'lesson'; if (authed && view !== 'run' && view !== 'lesson') $('nav').innerHTML = nav();
+}
+
+/* ---------- Mentor: the AI assistant (typed and spoken) ---------- */
+var MENTOR_NAME = 'Mentor';
+var mt = {open: false, mode: 'student', msgs: [], busy: false, state: 'idle', pending: null, voice: true, draft: '', interim: '', rec: null, spokeLast: false};
+var M_SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+var M_APPROVE = /^\s*(yes|yeah|yep|approve|approved|confirm|confirmed|go ahead|do it|okay|ok|sure|proceed)\b/i;
+var M_CANCEL = /^\s*(no|nope|cancel|stop|reject|don't|do not|never mind|nevermind)\b/i;
+function mIntent(t) { return M_CANCEL.test(t) ? 'cancel' : M_APPROVE.test(t) ? 'approve' : 'other'; }
+
+function mPlan() { return typeof loadPlan === 'function'; }
+async function mContext() {
+  var c = {today: today(), weekday: new Date().toLocaleDateString('en-GB', {weekday: 'long'}), time: new Date().toTimeString().slice(0, 5), mode: mt.mode,
+    courses: (D.courses || []).map(function (x) { var p = (D.prog || {})[x.id] || {}; return {id: String(x.id), name: x.name, code: courseCode(x), topics_done: p.taught || 0, topics_total: p.total || 0}; }),
+    due: {cards: (D.due || {}).cards || 0, questions: (D.due || {}).qs || 0}, streak: D.streak || 0, events: [], tests: [], features: {planner: mPlan()}};
+  if (mPlan()) try {
+    var q = await Promise.all([
+      sb.from('planner_events').select('id,title,day,start_time,end_time,kind,course_id').eq('user_id', U.id).gte('day', today()).lte('day', addDays(14)).order('day').limit(60),
+      sb.from('tests').select('id,title,test_date,course_id,kind').eq('user_id', U.id).gte('test_date', today()).order('test_date').limit(20)]);
+    c.events = (q[0].data || []).map(function (e) { e.id = String(e.id); e.course_id = e.course_id == null ? null : String(e.course_id); return e; });
+    c.tests = (q[1].data || []).map(function (e) { e.id = String(e.id); e.course_id = String(e.course_id); return e; });
+  } catch (e) { /* the assistant still works without these */ }
+  if (mt.mode === 'admin' && isAdmin) {
+    try {
+      var a = await Promise.all([sb.from('universities').select('id,name').order('name').limit(200), sb.from('faculties').select('id,name,university_id').order('name').limit(300), sb.from('programs').select('id,name,university_id,faculty_id').order('name').limit(400)]);
+      var s = function (r) { return (r.data || []).map(function (x) { var o = {}; Object.keys(x).forEach(function (k) { o[k] = x[k] == null ? null : String(x[k]); }); return o; }); };
+      var tx = await Promise.all([sb.from('textbooks').select('id,title').order('title').limit(100), sb.from('region_courses').select('region').limit(1000)]), seen = {}, regs = [];
+      (tx[1].data || []).forEach(function (r) { if (r.region && !seen[r.region]) { seen[r.region] = 1; regs.push(r.region); } });
+      c.admin = {universities: s(a[0]), faculties: s(a[1]), programs: s(a[2]), textbooks: s(tx[0]), regions: regs};
+    } catch (e) { c.admin = {universities: [], faculties: [], programs: [], textbooks: [], regions: []}; }
+  }
+  return c;
+}
+
+/* The actions the assistant may propose. Each one runs with the signed-in person's own session,
+   so the database's normal rules (and is_admin for admin actions) still decide what is allowed. */
+function mGo(v, id) {
+  var b = document.createElement('button'); b.hidden = true; b.dataset.a = id ? 'course' : 'tab'; b.dataset.v = id || v;
+  document.body.appendChild(b); b.click(); b.remove();
+  if (window.innerWidth < 900) { mt.open = false; mRender(); }
+}
+async function mOk(r) { if (r.error) throw new Error(r.error.message); return r; }
+var MX = {
+  go: async function (a) { mGo(a.view, a.view === 'course' ? a.course_id : null); return 'Opened ' + a.view; },
+  set_theme: async function (a) { setTheme(a.value); return 'Theme set to ' + a.value; },
+  add_event: async function (a) {
+    await mOk(await sb.from('planner_events').insert({user_id: U.id, kind: a.kind || 'event', title: a.title.trim(), course_id: a.course_id || null, day: a.day, end_day: null, start_time: a.start_time || null, end_time: a.end_time || null, repeat_weekly: false, repeat_until: null, note: (a.note || '').trim() || null}));
+    if (view === 'plan' && mPlan()) { await loadPlan(); render(); } return 'Added "' + a.title + '" on ' + a.day;
+  },
+  add_test: async function (a) {
+    await mOk(await sb.from('tests').insert({user_id: U.id, course_id: a.course_id, title: a.title.trim(), kind: a.kind || 'test', test_date: a.test_date, revision_days: a.revision_days || null}));
+    if (view === 'plan' && mPlan()) { await loadPlan(); render(); } return 'Added test "' + a.title + '" on ' + a.test_date;
+  },
+  make_flashcard: async function (a) {
+    await mOk(await sb.from('flashcards').insert({user_id: U.id, course_id: a.course_id, question: a.question.trim(), answer: a.answer.trim(), origin: 'manual', step: 0, due_date: addDays(1)}));
+    await loadHome(); if (view === 'home') render(); return 'Saved a flashcard';
+  },
+  delete_event: async function (a) {
+    await mOk(await sb.from('planner_events').delete().eq('id', a.id).eq('user_id', U.id));
+    if (view === 'plan' && mPlan()) { await loadPlan(); render(); } return 'Deleted the event';
+  },
+  build_textbook_lessons: async function (a) { return await mBulkStart(a); },
+  library_status: async function () { var t = await mLibraryStatus(); mPush('assistant', t); mRender(); return t; },
+  add_university: async function (a) { await mOk(await sb.from('universities').insert({name: a.name.trim(), country: (a.country || '').trim() || null})); await mAdm(); return 'Added university ' + a.name; },
+  add_faculty: async function (a) { await mOk(await sb.from('faculties').insert({university_id: a.university_id, name: a.name.trim()})); await mAdm(); return 'Added faculty ' + a.name; },
+  add_program: async function (a) { await mOk(await sb.from('programs').insert({university_id: a.university_id, faculty_id: a.faculty_id || null, name: a.name.trim()})); await mAdm(); return 'Added department ' + a.name; },
+  add_course: async function (a) {
+    var rows = a.program_ids.map(function (p) { var r = {program_id: p, name: a.name.trim(), level: a.level || null}; if (a.code) r.code = a.code.trim(); return r; });
+    await mOk(await sb.from('courses').insert(rows)); await mAdm(); return 'Added ' + a.name + ' to ' + rows.length + (rows.length === 1 ? ' department' : ' departments');
+  }
+};
+async function mAdm() { if (view === 'admin') { await loadAdmin(); render(); } }
+
+/* ---- bulk lesson building (admin): "build all the lessons" ---- */
+async function mAll(q) { // read every row, 1000 at a time
+  var out = [], from = 0;
+  for (var i = 0; i < 20; i++) { var r = await q(from, from + 999); if (r.error) throw new Error(r.error.message); out = out.concat(r.data || []); if ((r.data || []).length < 1000) break; from += 1000; }
+  return out;
+}
+// Which textbook chapters are connected to courses, which still need their topics planned, and which topics still need a lesson.
+async function mBulkScope(a) {
+  var rc = await mAll(function (x, y) { return sb.from('region_courses').select('region,course_id').range(x, y); }), courseOf = {};
+  rc.forEach(function (r) { if (r.region && !courseOf[r.region]) courseOf[r.region] = r.course_id; });
+  var chs = await mAll(function (x, y) { return sb.from('textbook_chapters').select('id,textbook_id,region,chapter_no,title').range(x, y); });
+  chs = chs.filter(function (c) { return courseOf[c.region] && (a.scope === 'all' || (a.scope === 'textbook' && String(c.textbook_id) === String(a.textbook_id)) || (a.scope === 'region' && c.region === a.region)); });
+  var tps = await mAll(function (x, y) { return sb.from('textbook_topics').select('id,chapter_id').range(x, y); });
+  var lz = await mAll(function (x, y) { return sb.from('lessons').select('material_id,status').like('material_id', 'tbt:%').range(x, y); });
+  var ready = {}; lz.forEach(function (l) { if (l.status === 'ready') ready[l.material_id] = 1; });
+  var byCh = {}; tps.forEach(function (t) { (byCh[t.chapter_id] = byCh[t.chapter_id] || []).push(t.id); });
+  var toPlan = [], todo = [];
+  chs.forEach(function (c) { var t = byCh[c.id] || []; if (!t.length) toPlan.push(c); t.forEach(function (id) { if (!ready['tbt:' + id]) todo.push({topic_id: id, course_id: courseOf[c.region], chapter_id: c.id}); }); });
+  return {chapters: chs, toPlan: toPlan, todo: todo, courseOf: courseOf};
+}
+async function mBulkCount(a) { var s = await mBulkScope(a); return {chapters: s.chapters.length, toPlan: s.toPlan.length, topics: s.todo.length}; }
+function mBulkLabel(c) {
+  var mins = Math.ceil((c.topics + c.toPlan * 8) * 1.5 / 3), t = mins >= 90 ? 'about ' + Math.round(mins / 60) + ' hours' : 'about ' + mins + ' minutes';
+  return 'Build lessons for ' + c.chapters + ' connected chapters: ' + c.topics + ' topics to build' + (c.toPlan ? ', and plan the topics of ' + c.toPlan + ' chapters first' : '') + '. Estimated ' + t + '. Finished lessons are skipped';
+}
+async function mBulkStart(a) {
+  if (mt.job && mt.job.running) throw new Error('A build is already running.');
+  var s = await mBulkScope(a);
+  if (!s.toPlan.length && !s.todo.length) return 'Everything in that scope is already built.';
+  mt.job = {running: true, stop: false, phase: 'planning', total: s.todo.length + s.toPlan.length * 8, done: 0, skipped: 0, streak: 0, failed: [], line: 'Starting'};
+  mBulkLoop(s, mt.job); // keeps running in the background while the person uses the app
+  mJobUpdate(); return 'Started building. I will keep going in the background, so please stay on this page.';
+}
+async function mBulkLoop(s, job) {
+  try {
+    for (var i = 0; i < s.toPlan.length && !job.stop && job.streak < 5; i++) {
+      var ch = s.toPlan[i]; job.line = 'Planning topics: chapter ' + (i + 1) + ' of ' + s.toPlan.length; mJobUpdate();
+      try {
+        var part = 0; for (var g = 0; g < 30; g++) { var p = await tbCall({step: 'plan', chapter_id: ch.id, part: part, auto: true, again: false}); if (p.done) break; part = p.next; }
+        var tp = await sb.from('textbook_topics').select('id').eq('chapter_id', ch.id);
+        (tp.data || []).forEach(function (t) { s.todo.push({topic_id: t.id, course_id: s.courseOf[ch.region], chapter_id: ch.id}); });
+        job.streak = 0;
+      } catch (e) { job.streak++; job.failed.push('Plan ' + (ch.title || 'chapter') + ': ' + ((e && e.message) || 'failed')); }
+    }
+    job.phase = 'building'; job.total = s.todo.length; job.done = 0; var todo = s.todo.slice();
+    var worker = async function (lane) {
+      while (todo.length && !job.stop && job.streak < 5) {
+        var it = todo.shift();
+        try {
+          var b = await tbCall({step: 'build', topic_id: it.topic_id, lane: lane, course_id: it.course_id});
+          if (b.busy) job.skipped++;
+          else { try { var rem = 1, k = 0; while (rem > 0 && k < 8) { var q = await tbCall({step: 'questions', lesson_id: b.lesson_id, lane: lane}); rem = q.remaining; k++; } } catch (e2) { /* questions can be finished later */ } job.streak = 0; }
+        } catch (e) { job.streak++; job.failed.push((e && e.message) || 'A topic failed'); }
+        job.done++; job.line = 'Building lessons: ' + job.done + ' of ' + job.total; mJobUpdate();
+      }
+    };
+    await Promise.all(['A', 'B', 'C'].map(worker));
+  } catch (e) { job.failed.push((e && e.message) || 'The build stopped'); }
+  job.running = false; job.phase = job.stop ? 'stopped' : job.streak >= 5 ? 'paused' : 'done';
+  var ok = Math.max(0, job.done - job.failed.length - job.skipped);
+  var m = job.phase === 'done' ? 'All done. ' + ok + ' lessons built' + (job.failed.length ? ', ' + job.failed.length + ' failed' : '') + '. Ask me to build again to retry the failed ones.'
+    : job.phase === 'stopped' ? 'Stopped. ' + ok + ' lessons were built. Ask me to build again and I will continue where I left off.'
+    : 'I paused because several topics failed in a row. The last problem was: ' + (job.failed[job.failed.length - 1] || 'unknown') + '. Ask me to build again to continue.';
+  mPush('assistant', m); mJobUpdate(); mRender(); mSpeak(m);
+}
+function mJobHtml() {
+  var j = mt.job; if (!j) return '';
+  var pct = j.total ? Math.min(100, Math.round(j.done / j.total * 100)) : 0;
+  return '<div class="mprop" style="border-color:var(--aq);background:rgba(45,212,191,.08)"><div class="lbl">' + (j.running ? 'Building lessons' : j.phase === 'done' ? 'Finished' : j.phase === 'stopped' ? 'Stopped' : 'Paused') + '</div>'
+    + '<div class="bar" style="margin:8px 0"><b style="width:' + pct + '%"></b></div><div class="sub" style="font-size:13px">' + esc(j.line) + (j.failed.length ? ' · ' + j.failed.length + ' failed' : '') + (j.skipped ? ' · ' + j.skipped + ' being built by someone else' : '') + '</div>'
+    + (j.running ? '<button class="ghost" data-m="jobstop" style="margin-top:8px;min-height:44px">Stop</button>' : '') + '</div>';
+}
+function mJobUpdate() { var el = $('mjob'); if (el) el.innerHTML = mJobHtml(); }
+async function mLibraryStatus() {
+  var s = await mBulkScope({scope: 'all'}), lz = await mAll(function (x, y) { return sb.from('lessons').select('status').like('material_id', 'tbt:%').range(x, y); });
+  var ready = lz.filter(function (l) { return l.status === 'ready'; }).length;
+  return 'Connected chapters: ' + s.chapters.length + '. Chapters still to plan: ' + s.toPlan.length + '. Topics still without a lesson: ' + s.todo.length + '. Textbook lessons ready: ' + ready + '.';
+}
+async function mRun(actions) {
+  var done = [], failed = [];
+  for (var i = 0; i < actions.length; i++) {
+    try { done.push(await MX[actions[i].type](actions[i].args)); }
+    catch (e) { failed.push((actions[i].label || actions[i].type) + ': ' + ((e && e.message) || 'it did not work')); }
+  }
+  return {done: done, failed: failed};
+}
+
+/* ---- conversation ---- */
+function mSet(s) { mt.state = s; var o = $('morb'), h = $('mhead'); ['listen', 'think', 'speak'].forEach(function (k) { if (o) o.classList.toggle(k, s === k); if (h) h.classList.toggle(k, s === k); }); var st = $('mstat'); if (st) st.textContent = mStatus(); }
+function mStatus() { return mt.state === 'listen' ? (mt.interim || 'Listening...') : mt.state === 'think' ? 'Thinking...' : mt.state === 'speak' ? 'Speaking...' : (mt.pending ? 'Waiting for your approval' : (M_SR ? 'Tap the mic to talk, or type' : 'Type your request')); }
+function mSpeak(text, then) {
+  if (!mt.voice || !('speechSynthesis' in window)) { if (then) then(); return; }
+  try { window.speechSynthesis.cancel(); } catch (e) {}
+  var u = new SpeechSynthesisUtterance(text); u.lang = 'en-GB'; u.rate = 1; mSet('speak');
+  u.onend = u.onerror = function () { mSet('idle'); if (then) then(); };
+  window.speechSynthesis.speak(u);
+}
+function mListen() {
+  if (!M_SR || mt.busy) return;
+  try { window.speechSynthesis.cancel(); } catch (e) {}
+  var r = new M_SR(); mt.rec = r; r.lang = 'en-NG'; r.interimResults = true; r.maxAlternatives = 1; var finalText = '';
+  r.onresult = function (e) { var t = ''; for (var i = e.resultIndex; i < e.results.length; i++) { t += e.results[i][0].transcript; if (e.results[i].isFinal) finalText = t; } mt.interim = t; var st = $('mstat'); if (st) st.textContent = t; };
+  r.onerror = function () { mt.rec = null; mt.interim = ''; mSet('idle'); };
+  r.onend = function () { mt.rec = null; var t = (finalText || mt.interim || '').trim(); mt.interim = ''; if (t) mSend(t, true); else mSet('idle'); mRender(); };
+  mSet('listen'); mRender(); try { r.start(); } catch (e) { mSet('idle'); }
+}
+function mStopListen() { if (mt.rec) { try { mt.rec.stop(); } catch (e) {} } }
+function mPush(role, text) { mt.msgs.push({role: role, content: text}); }
+async function mSend(text, spoken) {
+  text = (text || '').trim(); if (!text || mt.busy) return;
+  mt.spokeLast = !!spoken; mPush('user', text); mt.draft = '';
+  if (mt.job && mt.job.running && !mt.pending && mIntent(text) === 'cancel') { mt.job.stop = true; mt.job.line = 'Stopping after the topics in progress'; mJobUpdate(); mPush('assistant', 'Okay, I will stop after the topics in progress.'); mRender(); mSpeak('Okay, stopping.'); return; }
+  // While a proposal waits, a spoken or typed "approve" or "cancel" answers it without calling the AI.
+  if (mt.pending) {
+    var w = mIntent(text);
+    if (w === 'approve') { mRender(); await mApprove(spoken); return; }
+    if (w === 'cancel') { mt.pending = null; mPush('assistant', 'Okay, I cancelled that.'); mRender(); mSpeak('Okay, cancelled.'); return; }
+  }
+  mt.busy = true; mSet('think'); mRender();
+  var ctx = await mContext(), res;
+  try {
+    var r = await sb.functions.invoke('assistant', {body: {message: text, mode: mt.mode, context: ctx, history: mt.msgs.slice(-9, -1)}});
+    res = r.data; if (r.error || !res) res = {reply: 'I could not reach the assistant. Please try again.', actions: []};
+  } catch (e) { res = {reply: 'I could not reach the assistant. Please try again.', actions: []}; }
+  mt.busy = false;
+  var acts = res.actions || [];
+  for (var bi = acts.length - 1; bi >= 0; bi--) if (acts[bi].type === 'build_textbook_lessons') {
+    try { var cnt = await mBulkCount(acts[bi].args); if (!cnt.topics && !cnt.toPlan) { acts.splice(bi, 1); res.reply = (res.reply || '') + ' Everything in that scope is already built.'; } else acts[bi].label = mBulkLabel(cnt); }
+    catch (e) { acts[bi].label = (acts[bi].label || 'Build lessons') + ' (I could not count the work: ' + ((e && e.message) || 'error') + ')'; }
+  }
+  res.actions = acts;
+  var now = (res.actions || []).filter(function (a) { return a.confirm === 'none'; }), need = (res.actions || []).filter(function (a) { return a.confirm !== 'none'; });
+  mPush('assistant', res.reply || '...');
+  if (now.length) await mRun(now);
+  mt.pending = need.length ? need : null; mRender();
+  var tap = need.some(function (a) { return a.confirm === 'tap'; });
+  var bl = need.filter(function (a) { return a.type === 'build_textbook_lessons'; }).map(function (a) { return a.label; }).join('. ');
+  var say2 = res.reply + (bl ? ' ' + bl + '.' : '') + (need.length ? (tap ? ' Tap Approve to confirm.' : ' Say approve to confirm, or cancel.') : '');
+  mSpeak(say2, function () { if (mt.pending && mt.spokeLast && !tap && M_SR) mListen(); });
+}
+async function mApprove(spoken) {
+  var list = mt.pending || []; if (!list.length) return;
+  if (spoken && list.some(function (a) { return a.confirm === 'tap'; })) { mPush('assistant', 'That one needs a tap. Please press Approve.'); mRender(); mSpeak('That one needs a tap. Please press Approve.'); return; }
+  mt.pending = null; mt.busy = true; mSet('think'); mRender();
+  var r = await mRun(list); mt.busy = false;
+  var t = r.failed.length ? (r.done.length ? r.done.join('. ') + '. But: ' : 'That did not work: ') + r.failed.join('. ') : r.done.join('. ') + '.';
+  mPush('assistant', t); mRender(); mSpeak(r.failed.length ? 'Some of that did not work. Please check the screen.' : 'Done.');
+}
+
+/* ---- screen ---- */
+function mOrb() { return '<span class="ring"></span><span class="disc"><img src="' + MARK + '" alt=""></span>'; }
+function mentorSync() {
+  var show = !!U && ['home', 'courses', 'course', 'practice', 'run', 'results', 'lesson', 'plan', 'me', 'admin'].indexOf(view) > -1;
+  var o = $('morb'), p = $('mpanel');
+  if (!o) {
+    o = document.createElement('button'); o.id = 'morb'; o.className = 'morb'; o.setAttribute('aria-label', 'Open ' + MENTOR_NAME); o.innerHTML = mOrb(); document.body.appendChild(o);
+    p = document.createElement('div'); p.id = 'mpanel'; p.hidden = true; document.body.appendChild(p);
+    o.addEventListener('click', function () { if (mt.open) return; mt.mode = isAdmin && view === 'admin' ? 'admin' : 'student'; mt.open = true; mRender(); if (M_SR) mListen(); });
+    p.addEventListener('click', function (e) {
+      var b = e.target.closest('[data-m]'); if (!b) return; var k = b.dataset.m, v = b.dataset.v;
+      if (k === 'close') { mStopListen(); try { window.speechSynthesis.cancel(); } catch (x) {} mt.open = false; mSet('idle'); mRender(); }
+      else if (k === 'mic') { if (mt.state === 'listen') mStopListen(); else mListen(); }
+      else if (k === 'send') { var ta = $('mta'); mSend(ta ? ta.value : '', false); }
+      else if (k === 'chip') mSend(v, false);
+      else if (k === 'approve') mApprove(false);
+      else if (k === 'cancel') { mt.pending = null; mPush('assistant', 'Okay, I cancelled that.'); mRender(); }
+      else if (k === 'voice') { mt.voice = !mt.voice; if (!mt.voice) try { window.speechSynthesis.cancel(); } catch (x) {} mRender(); }
+      else if (k === 'jobstop') { if (mt.job) { mt.job.stop = true; mt.job.line = 'Stopping after the topics in progress'; mJobUpdate(); } }
+      else if (k === 'mode') { mt.mode = v; mt.pending = null; mRender(); }
+    });
+    p.addEventListener('keydown', function (e) { if (e.target.id === 'mta' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); mSend(e.target.value, false); } });
+    p.addEventListener('input', function (e) { if (e.target.id === 'mta') mt.draft = e.target.value; });
+  }
+  o.hidden = !show || mt.open; if (!show && mt.open) { mt.open = false; mRender(); }
+}
+function mRender() {
+  var p = $('mpanel'); if (!p) return; p.hidden = !mt.open; if (!mt.open) { mentorSync(); return; }
+  var o2 = $('morb'); if (o2) o2.hidden = true;
+  var chips = mt.mode === 'admin' ? ['Build all lessons', 'How many lessons are built?', 'Add a course'] : ['Plan my day', 'How ready am I?', 'Add a test'];
+  var msgs = mt.msgs.map(function (m) { return '<div class="mb ' + (m.role === 'user' ? 'u' : 'a') + '">' + esc(m.content) + '</div>'; }).join('');
+  var prop = '';
+  if (mt.pending) {
+    var tap = mt.pending.some(function (a) { return a.confirm === 'tap'; });
+    prop = '<div class="mprop"><div class="lbl">I will do this:</div><ul>' + mt.pending.map(function (a) { return '<li>' + esc(a.label) + '</li>'; }).join('') + '</ul><div class="sub" style="margin-bottom:8px">' + (tap ? 'This needs a tap.' : 'Say \u201capprove\u201d or \u201ccancel\u201d, or use the buttons.') + '</div><div style="display:grid;grid-template-columns:1fr 1.4fr;gap:8px"><button class="ghost" data-m="cancel">Cancel</button><button class="btn" data-m="approve" style="min-height:48px;box-shadow:none">Approve</button></div></div>';
+  }
+  var modeBar = isAdmin ? '<div class="mmode"><button data-m="mode" data-v="student" class="' + (mt.mode === 'student' ? 'on' : '') + '">Study</button><button data-m="mode" data-v="admin" class="' + (mt.mode === 'admin' ? 'on' : '') + '">Admin</button></div>' : '';
+  p.innerHTML = '<div class="mhead" id="mhead"><div class="o">' + mOrb() + '</div><div class="t"><b>' + esc(MENTOR_NAME) + '</b><div id="mstat">' + esc(mStatus()) + '</div></div>' + modeBar + '<button class="back" data-m="voice" aria-label="Voice replies" style="width:40px;height:40px;font-size:13px;font-weight:700">' + (mt.voice ? 'On' : 'Off') + '</button><button class="back" data-m="close" aria-label="Close">&times;</button></div>'
+    + '<div class="mmsgs" id="mmsgs">' + (msgs || '<div class="mb a">Hi, I am ' + esc(MENTOR_NAME) + '. ' + (mt.mode === 'admin' ? 'Tell me what to set up and I will ask you to approve it.' : 'Tell me what you need: planning, tests, questions or flashcards.') + '</div>') + prop + (!mt.msgs.length ? '<div class="mchips">' + chips.map(function (c) { return '<button data-m="chip" data-v="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') + '</div>' : '') + '</div>'
+    + '<div id="mjob">' + mJobHtml() + '</div><div class="mrow"><textarea id="mta" rows="1" placeholder="Type or tap the mic">' + esc(mt.draft) + '</textarea>' + (M_SR ? '<button class="mic' + (mt.state === 'listen' ? ' on' : '') + '" data-m="mic" aria-label="Talk">' + (mt.state === 'listen' ? 'Stop' : 'Talk') + '</button>' : '') + '<button class="send" data-m="send" aria-label="Send">Send</button></div>';
+  var h = $('mhead'); if (h) h.className = 'mhead ' + (mt.state === 'idle' ? '' : mt.state);
+  var box = $('mmsgs'); if (box) box.scrollTop = box.scrollHeight;
 }
 
 /* ---------- events ---------- */

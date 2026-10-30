@@ -318,7 +318,7 @@ async function boot() {
   if (SUPABASE_URL.indexOf('PASTE') === 0 || SUPABASE_KEY.indexOf('PASTE') === 0) { view = 'setup'; render(); return; }
   sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
   sb.auth.onAuthStateChange(function (ev, sess) {
-    if (ev === 'SIGNED_OUT') { U = null; P = null; isAdmin = false; recovering = false; view = 'auth'; render(); }
+    if (ev === 'SIGNED_OUT') { planLoaded = false; U = null; P = null; isAdmin = false; recovering = false; view = 'auth'; render(); }
     else if (ev === 'PASSWORD_RECOVERY') { recovering = true; if (sess) U = sess.user; view = 'reset'; msg = ''; render(); }
   });
   var r = await sb.auth.getSession();
@@ -338,7 +338,7 @@ async function afterLogin() {
   if (!P) { view = 'auth'; say('Your profile was not found. Ask the administrator to run the profile fix in Supabase.'); render(); return; }
   var ad = await sb.rpc('is_admin'); isAdmin = ad.data === true;
   if (!P.university_id || !P.program_id) { await startOnboard(); return; }
-  await loadHome(); view = 'home'; msg = ''; render();
+  planLoaded = false; await loadHome(); view = 'home'; msg = ''; render();
 }
 async function doForgot() {
   var em = $('f_email').value.trim(); keepEmail = em;
@@ -413,13 +413,25 @@ async function saveOnb() {
 }
 
 /* ---------- student data ---------- */
+var homeAt = 0, planLoaded = false, bgBusy = {};
+function bgRefresh(v) {
+  if (bgBusy[v] || !D.courses || (Date.now() - homeAt < 5000 && v !== 'plan')) return;
+  bgBusy[v] = 1;
+  (v === 'plan' ? Promise.all([loadHome(), loadPlan()]) : loadHome()).then(function () {
+    if (view !== v) return;
+    if (v === 'plan' && (pl.showSet || pl.add || pl.testId)) return;
+    render();
+  }).catch(function () {}).then(function () { bgBusy[v] = 0; });
+}
 async function loadHome() {
   var t = today(), since = addDays(-90);
+  var en = await sb.from('enrollments').select('course_id, courses(id,name,level,code)').eq('user_id', U.id);
+  var cids = (en.data || []).map(function (e) { return e.course_id; }).filter(Boolean);
   var q = await Promise.all([
-    sb.from('enrollments').select('course_id, courses(id,name,level,code)').eq('user_id', U.id),
+    Promise.resolve(en),
     sb.from('flashcards').select('id', {count: 'exact', head: true}).eq('user_id', U.id).lte('due_date', t).gte('step', 0),
     sb.from('question_progress').select('question_id', {count: 'exact', head: true}).eq('user_id', U.id).lte('due_date', t),
-    sb.from('topics').select('id,course_id'),
+    cids.length ? sb.from('topics').select('id,course_id').in('course_id', cids).limit(5000) : Promise.resolve({data: []}),
     sb.from('topic_progress').select('topic_id,taught').eq('user_id', U.id),
     sb.from('study_log').select('day,minutes').eq('user_id', U.id).gte('day', since)]);
   D.courses = (q[0].data || []).map(function (e) { return e.courses; }).filter(Boolean).sort(function (a, b) { return a.name.localeCompare(b.name); });
@@ -430,7 +442,7 @@ async function loadHome() {
   var days = {}; (q[5].data || []).forEach(function (r) { if (r.minutes > 0) days[r.day] = 1; });
   var s = 0, d = new Date(); if (!days[fmt(d)]) d.setDate(d.getDate() - 1);
   while (days[fmt(d)]) { s++; d.setDate(d.getDate() - 1); }
-  D.streak = s;
+  D.streak = s; homeAt = Date.now();
 }
 function paras(t) {
   var out = []; String(t || '').split(/\n+/).forEach(function (p) {
@@ -2855,9 +2867,13 @@ document.addEventListener('click', async function (e) {
   else if (a === 'tab') {
     msg = '';
     if (v === 'admin') { await loadAdmin(); view = 'admin'; }
-    else if (v === 'home') { await loadHome(); view = 'home'; }
-    else if (v === 'plan') { await loadHome(); await loadPlan(); pl.testId = null; pl.add = false; pl.showSet = false; view = 'plan'; }
-    else if (v === 'courses') { await loadHome(); view = 'courses'; }
+    else if (v === 'home' || v === 'courses') { view = v; bgRefresh(v); }
+    else if (v === 'plan') {
+      pl.testId = null; pl.add = false; pl.showSet = false;
+      if (!planLoaded) { await Promise.all([loadHome(), loadPlan()]); planLoaded = true; }
+      else bgRefresh('plan');
+      view = 'plan';
+    }
     else if (v === 'practice') { pr.pool = null; view = 'practice'; render(); await loadPool(); }
     else view = v;
     render(); window.scrollTo(0, 0);

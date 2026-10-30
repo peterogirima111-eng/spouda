@@ -178,21 +178,26 @@ input[type=date].in,input[type=time].in{min-width:0}
 .mhead{display:flex;align-items:center;gap:12px;padding:2px 2px 10px}
 .mhead .o{position:relative;width:34px;height:34px;flex:none}
 .mhead .o .ring{inset:0}
-.mhead .t{flex:1;min-width:0}.mhead .t b{font-size:16px}.mhead .t div{font-size:12.5px;color:var(--tx2)}
+.mhead .t{flex:1;min-width:0}.mhead .t b{font-size:16px;display:block;line-height:1.2}.mhead .t div{font-size:12.5px;color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
+.mhead .hb{flex:none;width:40px;height:40px;padding:0;border-radius:50%;border:1px solid var(--line);background:var(--glass);color:var(--tx);display:grid;place-items:center;line-height:0}
+.mhead .hb.off{color:var(--tx2);opacity:.7}
+.mhead svg,.mbox svg{display:block;flex:none}
 .mmsgs{flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;padding:4px 2px}
 .mb{max-width:88%;padding:10px 14px;border-radius:18px;font-size:14.5px;line-height:1.5;white-space:pre-wrap}
 .mb.u{align-self:flex-end;background:var(--vi);color:#fff;border-bottom-right-radius:6px}
 .mb.a{align-self:flex-start;background:var(--glass);border:1px solid var(--line);border-bottom-left-radius:6px}
 .mprop{border:1px solid #ff9a3c;border-radius:16px;padding:12px 14px;margin:8px 0 2px;background:rgba(255,154,60,.10)}
 .mprop ul{margin:6px 0 10px;padding-left:18px;font-size:14px;line-height:1.5}
-.mrow{display:flex;gap:8px;align-items:flex-end;padding-top:10px}
-.mrow textarea{flex:1;min-height:48px;max-height:110px;resize:none;border:1px solid var(--line);background:var(--glass);color:var(--tx);border-radius:16px;padding:12px 14px;font:inherit;font-size:15px}
-.mrow button{flex:none;width:48px;height:48px;border-radius:50%;border:1px solid var(--line);background:var(--glass);display:grid;place-items:center;font-size:13px;font-weight:700}
-.mrow .mic.on{border-color:#ff9a3c;background:rgba(255,154,60,.25)}
-.mrow .send{background:var(--vi);border-color:var(--vi);color:#fff}
+.mrow{padding-top:10px}
+.mbox{display:flex;align-items:flex-end;gap:2px;border:1px solid var(--line);background:var(--glass);border-radius:28px;padding:4px}
+.mbox:focus-within{border-color:var(--vi)}
+.mbox textarea{flex:1;min-width:0;min-height:40px;max-height:110px;resize:none;border:0;outline:0;background:transparent;color:var(--tx);padding:10px 6px;font:inherit;font-size:15px;line-height:20px}
+.mbox .ib{flex:none;width:40px;height:40px;padding:0;border-radius:50%;border:0;background:transparent;color:var(--tx2);display:grid;place-items:center;line-height:0}
+.mbox .ib.mic.on{background:rgba(255,154,60,.25);color:#ff9a3c}
+.mbox .ib.send{background:var(--vi);color:#fff}
 .mchips{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0}
 .mchips button{border:1px solid var(--line);background:var(--glass);border-radius:999px;min-height:40px;padding:0 14px;font-size:13px;font-weight:600}
-.mmode{display:flex;gap:6px}.mmode button{border:1px solid var(--line);background:transparent;border-radius:999px;min-height:34px;padding:0 12px;font-size:12px;font-weight:700}.mmode .on{background:var(--vi);border-color:var(--vi);color:#fff}
+.mmode{display:flex;gap:2px;flex:none;border:1px solid var(--line);background:var(--glass);border-radius:999px;padding:3px}.mmode button{width:34px;height:34px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--tx2);display:grid;place-items:center;line-height:0}.mmode .on{background:var(--vi);color:#fff}
 @media(min-width:900px){.morb{bottom:24px;right:24px}#mpanel{left:auto;right:24px;bottom:24px;width:410px;height:min(680px,calc(100dvh - 48px));border-radius:24px}}
 </style>
 </head>
@@ -2603,7 +2608,7 @@ async function mRun(actions) {
 
 /* ---- conversation ---- */
 function mSet(s) { mt.state = s; var o = $('morb'), h = $('mhead'); ['listen', 'think', 'speak'].forEach(function (k) { if (o) o.classList.toggle(k, s === k); if (h) h.classList.toggle(k, s === k); }); var st = $('mstat'); if (st) st.textContent = mStatus(); }
-function mStatus() { return mt.state === 'listen' ? (mt.interim || 'Listening...') : mt.state === 'think' ? 'Thinking...' : mt.state === 'speak' ? 'Speaking...' : (mt.pending ? 'Waiting for your approval' : (M_SR ? 'Tap the mic to talk, or type' : 'Type your request')); }
+function mStatus() { return mt.state === 'listen' ? (mt.interim || 'Listening...') : mt.state === 'think' ? 'Thinking...' : mt.state === 'speak' ? 'Speaking...' : (mt.pending ? 'Waiting for your approval' : (M_SR ? 'Tap the mic or type' : 'Type your request')); }
 function mSpeak(text, then) {
   if (!mt.voice || !('speechSynthesis' in window)) { if (then) then(); return; }
   try { window.speechSynthesis.cancel(); } catch (e) {}
@@ -2711,6 +2716,18 @@ function mentorSync() {
   }
   o.hidden = !show || mt.open; mOrbBadge(); if (!show && mt.open) { mt.open = false; mRender(); }
 }
+var M_ICO_P = {
+  study: '<path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/>',
+  admin: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+  vol: '<path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/>',
+  mute: '<path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/>',
+  close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  send: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
+  plus: '<path d="M12 5v14"/><path d="M5 12h14"/>'
+};
+function mIco(n, size) { var z = size || 20; return '<svg viewBox="0 0 24 24" width="' + z + '" height="' + z + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + M_ICO_P[n] + '</svg>'; }
 function mRender() {
   var p = $('mpanel'); if (!p) return; p.hidden = !mt.open; if (!mt.open) { mentorSync(); return; }
   var o2 = $('morb'); if (o2) o2.hidden = true;
@@ -2721,10 +2738,18 @@ function mRender() {
     var tap = mt.pending.some(function (a) { return a.confirm === 'tap'; });
     prop = '<div class="mprop"><div class="lbl">I will do this:</div><ul>' + mt.pending.map(function (a) { return '<li>' + esc(a.label) + '</li>'; }).join('') + '</ul><div class="sub" style="margin-bottom:8px">' + (tap ? 'This needs a tap.' : 'Say \u201capprove\u201d or \u201ccancel\u201d, or use the buttons.') + '</div><div style="display:grid;grid-template-columns:1fr 1.4fr;gap:8px"><button class="ghost" data-m="cancel">Cancel</button><button class="btn" data-m="approve" style="min-height:48px;box-shadow:none">Approve</button></div></div>';
   }
-  var modeBar = isAdmin ? '<div class="mmode"><button data-m="mode" data-v="student" class="' + (mt.mode === 'student' ? 'on' : '') + '">Study</button><button data-m="mode" data-v="admin" class="' + (mt.mode === 'admin' ? 'on' : '') + '">Admin</button></div>' : '';
-  p.innerHTML = '<div class="mhead" id="mhead"><div class="o">' + mOrb() + '</div><div class="t"><b>' + esc(MENTOR_NAME) + '</b><div id="mstat">' + esc(mStatus()) + '</div></div>' + modeBar + '<button class="back" data-m="voice" aria-label="Voice replies" style="width:40px;height:40px;font-size:13px;font-weight:700">' + (mt.voice ? 'On' : 'Off') + '</button><button class="back" data-m="close" aria-label="Close">&times;</button></div>'
+  var modeBtn = function (v, ico, label) { var on = mt.mode === v; return '<button data-m="mode" data-v="' + v + '" class="' + (on ? 'on' : '') + '" aria-label="' + label + '" aria-pressed="' + on + '" title="' + label + '">' + mIco(ico, 18) + '</button>'; };
+  var modeBar = isAdmin ? '<div class="mmode" role="group" aria-label="Mode">' + modeBtn('student', 'study', 'Study mode') + modeBtn('admin', 'admin', 'Admin mode') + '</div>' : '';
+  var canUp = mt.mode === 'admin' && isAdmin;
+  p.innerHTML = '<div class="mhead" id="mhead"><div class="o">' + mOrb() + '</div><div class="t"><b>' + esc(MENTOR_NAME) + '</b><div id="mstat">' + esc(mStatus()) + '</div></div>' + modeBar
+    + '<button class="hb' + (mt.voice ? '' : ' off') + '" data-m="voice" aria-label="Voice replies ' + (mt.voice ? 'on' : 'off') + '" aria-pressed="' + (mt.voice ? 'true' : 'false') + '" title="Voice replies">' + mIco(mt.voice ? 'vol' : 'mute') + '</button>'
+    + '<button class="hb" data-m="close" aria-label="Close" title="Close">' + mIco('close') + '</button></div>'
     + '<div class="mmsgs" id="mmsgs">' + (msgs || '<div class="mb a">Hi, I am ' + esc(MENTOR_NAME) + '. ' + (mt.mode === 'admin' ? 'Tell me what to set up and I will ask you to approve it. Tap + to upload past questions as a CSV, a picture or a PDF.' : 'Tell me what you need: planning, tests, questions or flashcards.') + '</div>') + prop + (!mt.msgs.length ? '<div class="mchips">' + chips.map(function (c) { return '<button data-m="chip" data-v="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') + '</div>' : '') + '</div>'
-    + '<div id="mjob">' + mJobHtml() + '</div><div class="mrow"><textarea id="mta" rows="1" placeholder="Type or tap the mic">' + esc(mt.draft) + '</textarea>' + (M_SR ? '<button class="mic' + (mt.state === 'listen' ? ' on' : '') + '" data-m="mic" aria-label="Talk">' + (mt.state === 'listen' ? 'Stop' : 'Talk') + '</button>' : '') + (mt.mode === 'admin' && isAdmin ? '<button data-m="attach" aria-label="Upload a CSV, picture or PDF">+</button><input type="file" id="mfile" hidden multiple accept=".csv,text/csv,image/*,application/pdf">' : '') + '<button class="send" data-m="send" aria-label="Send">Send</button></div>';
+    + '<div id="mjob">' + mJobHtml() + '</div><div class="mrow"><div class="mbox">'
+    + (canUp ? '<button class="ib" data-m="attach" aria-label="Upload a CSV, picture or PDF" title="Upload">' + mIco('plus') + '</button><input type="file" id="mfile" hidden multiple accept=".csv,text/csv,image/*,application/pdf">' : '')
+    + '<textarea id="mta" rows="1" placeholder="' + (canUp ? 'Type, or tap + to upload' : 'Type or tap the mic') + '">' + esc(mt.draft) + '</textarea>'
+    + (M_SR ? '<button class="ib mic' + (mt.state === 'listen' ? ' on' : '') + '" data-m="mic" aria-label="' + (mt.state === 'listen' ? 'Stop listening' : 'Talk') + '" title="' + (mt.state === 'listen' ? 'Stop' : 'Talk') + '">' + mIco(mt.state === 'listen' ? 'stop' : 'mic') + '</button>' : '')
+    + '<button class="ib send" data-m="send" aria-label="Send" title="Send">' + mIco('send') + '</button></div></div>';
   var h = $('mhead'); if (h) h.className = 'mhead ' + (mt.state === 'idle' ? '' : mt.state);
   var box = $('mmsgs'); if (box) box.scrollTop = box.scrollHeight;
 }
